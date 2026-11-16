@@ -2627,6 +2627,115 @@ final class BackgroundIndexingTests: SourceKitLSPTestCase {
     XCTAssertEqual(symbols?.compactMap(\.symbolInformation?.name), ["myTestFunc()"])
   }
 
+  func testIndexFromPreviousSessionIsUsedUntilBuildServerReportsOutputPaths() async throws {
+    // Non-final so that subclasses can change how sources are reported; their state is immutable.
+    class BuildServer: CustomBuildServer, @unchecked Sendable {
+      /// Whether `buildTarget/sources` omits output paths.
+      class var omitsOutputPaths: Bool { false }
+      /// Whether `buildTarget/sources` waits for `sourcesReleased`, like a build server still computing its sources.
+      class var holdsSources: Bool { false }
+
+      let inProgressRequestsTracker = CustomBuildServerInProgressRequestTracker()
+      let sourcesReleased = MultiEntrySemaphore(name: "Sources released")
+      private let projectRoot: URL
+
+      required init(projectRoot: URL, connectionToSourceKitLSP: any LanguageServerProtocol.Connection) {
+        self.projectRoot = projectRoot
+      }
+
+      func initializeBuildRequest(_ request: InitializeBuildRequest) async throws -> InitializeBuildResponse {
+        return try initializationResponseSupportingBackgroundIndexing(
+          projectRoot: projectRoot,
+          outputPathsProvider: true
+        )
+      }
+
+      func buildTargetSourcesRequest(_ request: BuildTargetSourcesRequest) async throws -> BuildTargetSourcesResponse {
+        if Self.holdsSources {
+          try await sourcesReleased.waitOrThrow()
+        }
+        let outputPath = Self.omitsOutputPaths ? nil : fakeOutputPath(for: "test.swift", in: "dummy")
+        return BuildTargetSourcesResponse(items: [
+          SourcesItem(
+            target: .dummy,
+            sources: [
+              SourceItem(
+                uri: URI(projectRoot.appending(component: "test.swift")),
+                kind: .file,
+                generated: false,
+                dataKind: .sourceKit,
+                data: SourceKitSourceItemData(outputPath: outputPath).encodeToLSPAny()
+              )
+            ]
+          )
+        ])
+      }
+
+      func textDocumentSourceKitOptionsRequest(
+        _ request: TextDocumentSourceKitOptionsRequest
+      ) async throws -> TextDocumentSourceKitOptionsResponse? {
+        var arguments = [request.textDocument.uri.pseudoPath, "-o", fakeOutputPath(for: "test.swift", in: "dummy")]
+        if let defaultSDKPath {
+          arguments += ["-sdk", defaultSDKPath]
+        }
+        return TextDocumentSourceKitOptionsResponse(compilerArguments: arguments)
+      }
+    }
+
+    final class BuildServerHoldingSources: BuildServer, @unchecked Sendable {
+      override class var holdsSources: Bool { true }
+    }
+
+    final class BuildServerWithoutOutputPaths: BuildServer, @unchecked Sendable {
+      override class var omitsOutputPaths: Bool { true }
+    }
+
+    let files: [RelativeFileLocation: String] = ["test.swift": "func myTestFunc() {}"]
+
+    func symbolNames(in project: CustomBuildServerTestProject<some BuildServer>) async throws -> [String] {
+      let symbols = try await project.testClient.send(WorkspaceSymbolsRequest(query: "myTestFu"))
+      return symbols?.compactMap(\.symbolInformation?.name) ?? []
+    }
+
+    // Index the project, then shut down so that the index database is saved.
+    let previousSession = try await CustomBuildServerTestProject(
+      files: files,
+      buildServer: BuildServer.self,
+      enableBackgroundIndexing: true
+    )
+    _ = try await previousSession.testClient.send(ShutdownRequest())
+
+    // While the build server hasn't reported its sources, the units of the previous session answer queries. Once it
+    // reports them, only units with the reported output paths are visible.
+    let sessionHoldingSources = try await CustomBuildServerTestProject(
+      files: files,
+      buildServer: BuildServerHoldingSources.self,
+      pollIndex: false,
+      testScratchDir: previousSession.scratchDirectory
+    )
+    let namesBeforeSources = try await symbolNames(in: sessionHoldingSources)
+    XCTAssertEqual(namesBeforeSources, ["myTestFunc()"])
+    try sessionHoldingSources.buildServer().sourcesReleased.signal()
+    try await sessionHoldingSources.testClient.send(SynchronizeRequest(index: true))
+    let namesAfterSources = try await symbolNames(in: sessionHoldingSources)
+    XCTAssertEqual(namesAfterSources, ["myTestFunc()"])
+    _ = try await sessionHoldingSources.testClient.send(ShutdownRequest())
+
+    // A build server that reports no output paths makes the stored units invisible once it has answered.
+    let project = try await CustomBuildServerTestProject(
+      files: files,
+      buildServer: BuildServerWithoutOutputPaths.self,
+      pollIndex: false,
+      testScratchDir: previousSession.scratchDirectory
+    )
+    try await project.testClient.send(SynchronizeRequest(index: true))
+    let names = try await symbolNames(in: project)
+    XCTAssertEqual(names, [])
+
+    // Releasing a session removes the scratch directory that all sessions share.
+    withExtendedLifetime((previousSession, sessionHoldingSources)) {}
+  }
+
   func testEnsureSymbolsLoadedIntoIndexstoreDbWhenIndexingHasFinished() async throws {
     let testSetupComplete = ThreadSafeBox<Bool>(initialValue: false)
     let updateIndexStoreStarted = self.expectation(description: "Update index store started")
