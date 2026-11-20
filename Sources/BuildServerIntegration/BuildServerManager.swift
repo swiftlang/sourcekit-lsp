@@ -515,6 +515,8 @@ package actor BuildServerManager: QueueBasedMessageHandler {
 
   private var cachedAdjustedSourceKitOptions = RequestCache<TextDocumentSourceKitOptionsRequest>()
 
+  private var cachedAdjustedBuildSettings = RequestCache<TextDocumentBuildSettingsRequest>()
+
   /// One instance of every compiler argument in `cachedAdjustedSourceKitOptions`.
   ///
   /// Files in the same target have mostly the same compiler arguments, so sharing the strings between the cached
@@ -576,6 +578,13 @@ package actor BuildServerManager: QueueBasedMessageHandler {
       return await initializeResult.value?.sourceKitData
     }
   }
+
+  /// Whether build settings come from the `buildSettings` request, in which the build server picks a file's canonical
+  /// target when none is requested.
+  ///
+  /// `false` until the build server answers `build/initialize`, so that deciding which request to send never waits on
+  /// a build server that is slow to initialize.
+  package private(set) var buildServerPicksCanonicalTarget = false
 
   package init(
     buildServerSpec: BuildServerSpec?,
@@ -656,6 +665,7 @@ package actor BuildServerManager: QueueBasedMessageHandler {
         // client -> server
         addCapability(BuildTargetPrepareRequest.method, .dictionary(["version": .int(1)]))
         addCapability(TextDocumentSourceKitOptionsRequest.method, .dictionary(["version": .int(1)]))
+        addCapability(TextDocumentBuildSettingsRequest.method, .dictionary(["version": .int(1)]))
         addCapability(WorkspaceWaitForBuildSystemUpdatesRequest.method, .dictionary(["version": .int(1)]))
         // server -> client
         addCapability(FileOptionsChangedNotification.method, .dictionary(["version": .int(1)]))
@@ -683,6 +693,7 @@ package actor BuildServerManager: QueueBasedMessageHandler {
           ShowMessageNotification(type: .error, message: "Failed to initialize build server: \(errorMessage)")
         )
       }
+      self.buildServerPicksCanonicalTarget = initializeResponse?.sourceKitData?.buildSettingsProvider ?? false
 
       if let initializeResponse, !(initializeResponse.sourceKitData?.sourceKitOptionsProvider ?? false),
         case .external(let externalBuildServerAdapter) = buildServerAdapter
@@ -844,6 +855,13 @@ package actor BuildServerManager: QueueBasedMessageHandler {
           return true
         }
         return changedTargets.contains(cacheKey.target)
+      }
+      self.cachedAdjustedBuildSettings.clear(isolation: self) { cacheKey in
+        // Settings requested without a target are for the canonical target, which any change can change.
+        guard let changedTargets, let target = cacheKey.target else {
+          return true
+        }
+        return changedTargets.contains(target)
       }
       self.cachedBuildTargets.clearAll(isolation: self)
       self.cachedTargetSources.clear(isolation: self) { cacheKey in
@@ -1176,13 +1194,28 @@ package actor BuildServerManager: QueueBasedMessageHandler {
 
   /// Returns the build settings for `document` from `buildServer`.
   ///
+  /// If `target` is `nil`, the build settings are for the canonical target that the build server picks. This requires
+  /// `buildServerPicksCanonicalTarget`.
+  ///
   /// Implementation detail of `buildSettings(for:language:)`.
   private func buildSettingsFromBuildServer(
     for document: DocumentURI,
-    in target: BuildTargetIdentifier,
+    in target: BuildTargetIdentifier?,
     language: Language
   ) async throws -> FileBuildSettings? {
     guard let buildServerAdapter = try await buildServerAdapterAfterInitialized else {
+      return nil
+    }
+    if buildServerPicksCanonicalTarget {
+      return try await buildSettingsFromBuildSettingsRequest(
+        for: document,
+        in: target,
+        language: language,
+        buildServerAdapter: buildServerAdapter
+      )
+    }
+    guard let target else {
+      logger.fault("Requesting build settings without a target from a build server that doesn't pick one")
       return nil
     }
     let request = TextDocumentSourceKitOptionsRequest(
@@ -1213,7 +1246,65 @@ package actor BuildServerManager: QueueBasedMessageHandler {
       workingDirectory: response.workingDirectory,
       language: language,
       data: response.data,
-      isFallback: false
+      isFallback: false,
+      target: target
+    )
+  }
+
+  private func buildSettingsFromBuildSettingsRequest(
+    for document: DocumentURI,
+    in target: BuildTargetIdentifier?,
+    language: Language,
+    buildServerAdapter: BuildServerAdapter
+  ) async throws -> FileBuildSettings? {
+    // The priority doesn't change the answer, so it isn't part of the cache key.
+    let cacheKey = TextDocumentBuildSettingsRequest(
+      textDocument: TextDocumentIdentifier(document),
+      target: target,
+      language: language
+    )
+    let priority: SourceKitRequestPriority = Task.currentPriority >= .medium ? .interactive : .background
+    let response = try await cachedAdjustedBuildSettings.get(cacheKey, isolation: self) { cacheKey in
+      var request = cacheKey
+      request.priority = priority
+      guard var response = try await buildServerAdapter.send(request) else {
+        return nil
+      }
+      let options = TextDocumentSourceKitOptionsResponse(
+        compilerArguments: response.compilerArguments,
+        workingDirectory: response.workingDirectory,
+        data: response.data
+      )
+      let adjustedOptions: TextDocumentSourceKitOptionsResponse? =
+        switch language.semanticKind {
+        case .swift:
+          options.adjustArgsForSemanticSwiftFunctionality(fileToIndex: document)
+        case .clang:
+          options.adjustingArgsForSemanticClangFunctionality()
+        default:
+          options
+        }
+      guard let adjustedOptions = await self.sharingCompilerArgumentStrings(adjustedOptions) else {
+        return nil
+      }
+      response.compilerArguments = adjustedOptions.compilerArguments
+      response.workingDirectory = adjustedOptions.workingDirectory
+      response.data = adjustedOptions.data
+      return response
+    }
+
+    guard let response else {
+      return nil
+    }
+
+    return FileBuildSettings(
+      compilerArguments: response.compilerArguments,
+      workingDirectory: response.workingDirectory,
+      language: language,
+      data: response.data,
+      isFallback: false,
+      target: response.target,
+      toolchain: response.toolchain
     )
   }
 
@@ -1342,6 +1433,8 @@ package actor BuildServerManager: QueueBasedMessageHandler {
       return nil
     }
     siblingSettings.isFallback = true
+    // The sibling's target doesn't build `document`.
+    siblingSettings.target = nil
     switch language.semanticKind {
     case .swift:
       siblingSettings.compilerArguments += [try documentFileURL.filePath]
@@ -1351,6 +1444,51 @@ package actor BuildServerManager: QueueBasedMessageHandler {
       return nil
     }
     return siblingSettings
+  }
+
+  /// Returns the build settings of `mainFile` in the canonical target that the build server picks, used for
+  /// `changedDocument`.
+  ///
+  /// If no target builds `mainFile`, the build server fails or it doesn't answer within the timeout, returns
+  /// `fallbackSettings`, inferring them from a related file only if no target builds `mainFile`.
+  private func buildSettingsForCanonicalTarget(
+    of mainFile: DocumentURI,
+    changedDocument: DocumentURI,
+    language: Language?,
+    fallbackAfterTimeout: Bool,
+    fallbackSettings: (_ language: Language, _ inferFromRelatedFile: Bool) async -> FileBuildSettings?
+  ) async -> FileBuildSettings? {
+    let languageFromBuildServer = await orLog("Getting default language") {
+      try await self.defaultLanguageInCanonicalTarget(for: mainFile)
+    }
+    guard let languageForFile = language ?? languageFromBuildServer else {
+      // We don't know the language as which to interpret the document, so we can't ask the build server for its
+      // settings.
+      return nil
+    }
+    let result: WithTimeoutResult<FileBuildSettings?>
+    do {
+      if fallbackAfterTimeout {
+        result = try await withTimeoutResult(options.buildSettingsTimeoutOrDefault) {
+          try await self.buildSettingsFromBuildServer(for: mainFile, in: nil, language: languageForFile)
+        } resultReceivedAfterTimeout: { _ in
+          await self.filesBuildSettingsChangedDebouncer.scheduleCall([changedDocument])
+        }
+      } else {
+        result = .result(try await self.buildSettingsFromBuildServer(for: mainFile, in: nil, language: languageForFile))
+      }
+    } catch {
+      logger.error("Getting build settings for \(mainFile.forLogging) failed: \(error.forLogging)")
+      return await fallbackSettings(languageForFile, false)
+    }
+    switch result {
+    case .result(let settings?):
+      return settings
+    case .result(nil):
+      return await fallbackSettings(languageForFile, true)
+    case .timedOut:
+      return await fallbackSettings(languageForFile, false)
+    }
   }
 
   /// Returns the build settings for the given document.
@@ -1396,6 +1534,53 @@ package actor BuildServerManager: QueueBasedMessageHandler {
     ) async -> (mainFile: DocumentURI, settings: FileBuildSettings)? {
       let mainFile = await self.mainFile(for: document, language: language)
       let settings: FileBuildSettings? = await orLog("Getting build settings") { () -> FileBuildSettings? in
+        /// Settings for `document` when no target builds `mainFile`, or when the build server didn't answer in time.
+        func fallbackSettings(
+          language languageForFile: Language,
+          inferFromRelatedFile: Bool
+        ) async -> FileBuildSettings? {
+          if inferFromRelatedFile && allowInferenceFromRelatedFile {
+            let settingsFromCopySource = await orLog("Inferring build settings from copy source") {
+              try await self.fallbackBuildSettingsInferredFromCopySource(
+                of: document,
+                target: explicitlyRequestedTarget,
+                language: language,
+                fallbackAfterTimeout: fallbackAfterTimeout
+              )
+            }
+            if let settingsFromCopySource {
+              return settingsFromCopySource
+            }
+
+            let settingsFromSibling = await orLog("Inferring build settings from sibling file") {
+              try await self.fallbackBuildSettingsInferredFromSiblingFile(
+                of: document,
+                target: explicitlyRequestedTarget,
+                language: language,
+                fallbackAfterTimeout: fallbackAfterTimeout
+              )
+            }
+            if let settingsFromSibling {
+              return settingsFromSibling
+            }
+          }
+          return fallbackBuildSettings(
+            for: document,
+            language: languageForFile,
+            options: options.fallbackBuildSystemOrDefault
+          )
+        }
+
+        if explicitlyRequestedTarget == nil, self.buildServerPicksCanonicalTarget {
+          return await buildSettingsForCanonicalTarget(
+            of: mainFile,
+            changedDocument: document,
+            language: language,
+            fallbackAfterTimeout: fallbackAfterTimeout,
+            fallbackSettings: fallbackSettings
+          )
+        }
+
         let target: WithTimeoutResult<BuildTargetIdentifier?> =
           if let explicitlyRequestedTarget {
             .result(explicitlyRequestedTarget)
@@ -1429,40 +1614,11 @@ package actor BuildServerManager: QueueBasedMessageHandler {
             fallbackAfterTimeout: fallbackAfterTimeout
           )
         case .result(nil):
-          if allowInferenceFromRelatedFile {
-            let settingsFromCopySource = await orLog("Inferring build settings from copy source") {
-              try await self.fallbackBuildSettingsInferredFromCopySource(
-                of: document,
-                target: explicitlyRequestedTarget,
-                language: language,
-                fallbackAfterTimeout: fallbackAfterTimeout
-              )
-            }
-            if let settingsFromCopySource {
-              return settingsFromCopySource
-            }
-
-            let settingsFromSibling = await orLog("Inferring build settings from sibling file") {
-              try await self.fallbackBuildSettingsInferredFromSiblingFile(
-                of: document,
-                target: explicitlyRequestedTarget,
-                language: language,
-                fallbackAfterTimeout: fallbackAfterTimeout
-              )
-            }
-            if let settingsFromSibling {
-              return settingsFromSibling
-            }
-          }
-          fallthrough
+          return await fallbackSettings(language: languageForFile, inferFromRelatedFile: true)
         case .timedOut:
           // If we timed out, we don't want to try inferring the build settings from a sibling since that would kick off
           // new requests to the build server, which will likely also time out.
-          return fallbackBuildSettings(
-            for: document,
-            language: languageForFile,
-            options: options.fallbackBuildSystemOrDefault
-          )
+          return await fallbackSettings(language: languageForFile, inferFromRelatedFile: false)
         }
       }
       guard let settings else {
@@ -1613,6 +1769,13 @@ package actor BuildServerManager: QueueBasedMessageHandler {
       // `buildTarget/didChange`, this keeps the targets prepared.
       logger.info("Preparation changed SourceKit options of \(changedTargets.count) targets")
       self.cachedAdjustedSourceKitOptions.clear(isolation: self) { changedTargets.contains($0.target) }
+      self.cachedAdjustedBuildSettings.clear(isolation: self) { cacheKey in
+        // The canonical target of settings requested without a target isn't known from the key.
+        guard let target = cacheKey.target else {
+          return true
+        }
+        return changedTargets.contains(target)
+      }
       if !watchedFiles.isEmpty {
         await filesBuildSettingsChangedDebouncer.scheduleCall(Set(watchedFiles.keys))
       }

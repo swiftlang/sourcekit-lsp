@@ -14,6 +14,10 @@ Definition is the same as in LSP.
 
 ```ts
 export interface SourceKitInitializeBuildResponseData {
+  /** Whether the server implements the `sourcekit/textDocument/buildSettings` request. If it does, SourceKit-LSP uses
+   * it instead of `sourcekit/textDocument/sourceKitOptions` and lets the build server pick a file's canonical target. */
+  buildSettingsProvider?: bool;
+
   /** The path at which SourceKit-LSP can store its index database, aggregating data from `indexStorePath`.
    * This should point to a directory that can be exclusively managed by SourceKit-LSP. Its exact location can be arbitrary. */
   indexDatabasePath?: string;
@@ -176,6 +180,61 @@ export interface SourceKitSourceItemData {
    * the original source file instead of jumping to a file in the build directory.
    */
   copyDestinations?: DocumentURI[];
+}
+```
+
+## `sourcekit/textDocument/buildSettings`
+
+The `TextDocumentBuildSettingsRequest` request is sent from the client to the server to query for the compiler options necessary to compile a file, optionally in a given target. If the client omits the target, the build server picks the file's canonical target and reports it in the response, together with the toolchain that builds the file.
+
+The build settings are considered up-to-date and can be cached by SourceKit-LSP until a `buildTarget/didChange` is sent. Settings requested without a target are for the canonical target, which any change can change.
+
+The request returns `nil` if the build server knows no build settings for the file: in the given target, or, if no target is given, in any target. A build server that can't currently tell, for example because it hasn't loaded the project yet, fails the request instead.
+
+The build server advertises support for this request with `buildSettingsProvider` in `SourceKitInitializeBuildResponseData`. SourceKit-LSP then sends it for every build settings request instead of `sourcekit/textDocument/sourceKitOptions`.
+
+- method: `sourcekit/textDocument/buildSettings`
+- params: `TextDocumentBuildSettingsParams`
+- result: `TextDocumentBuildSettingsResult`
+
+```ts
+export interface TextDocumentBuildSettingsRequest {
+  /** The URI of the document to get settings for */
+  textDocument: TextDocumentIdentifier;
+
+  /** The target to get settings for. If omitted, the build server answers for the file's canonical target. */
+  target?: BuildTargetIdentifier;
+
+  /** The language with which the document was opened in the editor. */
+  language: LanguageId;
+
+  /** What the settings are for: `"editor"` or `"index"`. An index request may be answered with a command line that
+   * uses explicitly built modules, which an editor request isn't. */
+  purpose?: string;
+
+  /** How soon the client needs the answer, so the build server can schedule the work it causes: `"interactive"` if
+   * a user is waiting on it, `"background"` for work such as indexing. It doesn't change the answer. Build servers
+   * should treat values they don't know like an omitted priority. */
+  priority?: string;
+}
+
+export interface TextDocumentBuildSettingsResult {
+  /** The compiler options required for the requested file. */
+  compilerArguments: string[];
+
+  /** The working directory for the compile command. */
+  workingDirectory?: string;
+
+  /** The target the settings are for: the requested one, or the canonical one if none was requested. */
+  target: BuildTargetIdentifier;
+
+  /** The identifier of the toolchain the file's compiler comes from, or omitted if it comes from no registered
+   * toolchain. */
+  toolchain?: string;
+
+  /** Additional data that will not be interpreted by SourceKit-LSP but made available to clients in the
+   * `sourcekit/workspace/sourceKitOptions` LSP request. */
+  data?: LSPAny;
 }
 ```
 
