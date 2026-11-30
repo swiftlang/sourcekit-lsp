@@ -222,8 +222,14 @@ package final class TestSourceKitLSPClient: MessageHandler, Sendable {
     preInitialization?(self)
     if initialize {
       let capabilities = capabilities
-      self.initializeResult = try await withTimeout(defaultTimeoutDuration) {
-        try await self.send(
+      // Capture `self` weakly. `withTimeout` runs the body in a separate task and returns as soon as the body produces
+      // its result, so that task may still hold the closure for a short time afterwards. A strong capture could keep
+      // the client alive after the test has released it.
+      self.initializeResult = try await withTimeout(defaultTimeoutDuration) { [weak self] in
+        guard let self else {
+          throw CancellationError()
+        }
+        return try await self.send(
           InitializeRequest(
             processId: nil,
             rootPath: nil,
