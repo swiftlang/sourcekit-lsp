@@ -46,18 +46,15 @@ final class LifecycleTests: SourceKitLSPTestCase {
   }
 
   func testTestClientIsDeallocatedWhenReleasedWithRequestInFlight() async throws {
-    /*
-    *
-    * THIS TEST IS FLAKY, DISABLING IT
-    *
-    */
-    try XCTSkipIf(true, "Flaky in CI")
-
     // The test client shuts down the server in its deinit. That must happen when the test releases the client, not
     // later on a background task while the next test is already running.
     // Delay the reply so that the request's timeout task is still pending when the client is released.
+    final class WeakClient: Sendable {
+      nonisolated(unsafe) weak var value: TestSourceKitLSPClient?
+    }
+    let weakClient = WeakClient()
+    let clientDeallocatedAtReply = ThreadSafeBox<Bool?>(initialValue: nil)
     let requestReplied = self.expectation(description: "Request replied")
-    weak var weakClient: TestSourceKitLSPClient?
     do {
       let testClient = try await TestSourceKitLSPClient(
         hooks: Hooks(preHandleRequest: { request in
@@ -66,23 +63,19 @@ final class LifecycleTests: SourceKitLSPTestCase {
           }
         })
       )
-      weakClient = testClient
+      weakClient.value = testClient
       testClient.send(SynchronizeRequest()) { _ in
+        // When the test releases the client, its deinit starts and waits for the server to shut down, which happens
+        // after this reply. So the client must be gone by now. If the timeout task still held it, it would not be.
+        clientDeallocatedAtReply.withLock { $0 = weakClient.value == nil }
         requestReplied.fulfill()
       }
     }
-    XCTAssertNil(weakClient, "Test client was kept alive after it was released")
     try await fulfillmentOfOrThrow(requestReplied)
+    XCTAssertEqual(clientDeallocatedAtReply.value, true, "Test client was kept alive after it was released")
   }
 
   func testTestClientDoesNotRetainCompletionHandlerAfterReply() async throws {
-    /*
-    *
-    * THIS TEST IS FLAKY, DISABLING IT
-    *
-    */
-    try XCTSkipIf(true, "Flaky in CI")
-
     // A completion handler may capture the test client. Once the handler has run, the test client must drop it right
     // away. Otherwise its captures, possibly the last reference to the client, are released later by a background task.
     final class Sentinel: Sendable {
@@ -92,9 +85,26 @@ final class LifecycleTests: SourceKitLSPTestCase {
     }
     let handlerTask = ThreadSafeBox<Int?>(initialValue: nil)
     let handlerReleaseTask = ThreadSafeBox<Int?>(initialValue: nil)
+    // Hold the first reply until `send` has returned. Otherwise the caller's reference to the completion handler can be
+    // the last one, and the handler would be released on the test's task.
+    let sendReturned = self.expectation(description: "send returned")
+    let synchronizeRequestCount = ThreadSafeBox<Int>(initialValue: 0)
     weak var weakClient: TestSourceKitLSPClient?
     do {
-      let testClient = try await TestSourceKitLSPClient()
+      let testClient = try await TestSourceKitLSPClient(
+        hooks: Hooks(preHandleRequest: { request in
+          guard request is SynchronizeRequest else {
+            return
+          }
+          let isFirst = synchronizeRequestCount.withLock {
+            $0 += 1
+            return $0 == 1
+          }
+          if isFirst {
+            try? await fulfillmentOfOrThrow(sendReturned)
+          }
+        })
+      )
       weakClient = testClient
       // Only the completion handler holds the sentinel. It records the task that releases the handler.
       let sentinel = Sentinel { handlerReleaseTask.withLock { $0 = withUnsafeCurrentTask { $0?.hashValue } } }
@@ -103,6 +113,7 @@ final class LifecycleTests: SourceKitLSPTestCase {
         handlerTask.withLock { $0 = withUnsafeCurrentTask { $0?.hashValue } }
       }
       _ = consume sentinel
+      sendReturned.fulfill()
       // `SynchronizeRequest` waits for all earlier requests to finish handling, including their reply.
       try await testClient.send(SynchronizeRequest())
     }
