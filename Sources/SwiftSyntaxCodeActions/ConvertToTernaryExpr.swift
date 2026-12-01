@@ -74,6 +74,10 @@ package struct ConvertToTernaryExpr: SyntaxCodeActionProvider {
       }
     }
 
+    guard !containsCommentDiscardedByReplacing(bindingDecl, and: ifExpr) else {
+      return []
+    }
+
     let conditionText = conditionExpr.trimmedDescription
     let thenText = thenAssignment.value.trimmedDescription
     let elseText = elseAssignment.value.trimmedDescription
@@ -115,6 +119,31 @@ package struct ConvertToTernaryExpr: SyntaxCodeActionProvider {
       }
     )
     return items.isEmpty ? nil : items
+  }
+
+  /// Returns `true` if replacing the declaration and `ifExpr` would discard a comment.
+  ///
+  /// Comments in the leading trivia of the first token and the trailing trivia of the last token are outside the
+  /// replacement range and are preserved.
+  private static func containsCommentDiscardedByReplacing(
+    _ bindingDecl: VariableDeclSyntax?,
+    and ifExpr: IfExprSyntax
+  ) -> Bool {
+    let nodes: [Syntax] = bindingDecl.map { [Syntax($0), Syntax(ifExpr)] } ?? [Syntax(ifExpr)]
+    for (nodeIndex, node) in nodes.enumerated() {
+      let tokens = Array(node.tokens(viewMode: .sourceAccurate))
+      for (tokenIndex, token) in tokens.enumerated() {
+        let isFirstToken = nodeIndex == 0 && tokenIndex == 0
+        let isLastToken = nodeIndex == nodes.count - 1 && tokenIndex == tokens.count - 1
+        if !isFirstToken, token.leadingTrivia.contains(where: { $0.isComment }) {
+          return true
+        }
+        if !isLastToken, token.trailingTrivia.contains(where: { $0.isComment }) {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   /// Returns the destination and value of the only assignment in `codeBlock`, or `nil` if there isn't exactly one.

@@ -4735,6 +4735,57 @@ final class CodeActionTests: SourceKitLSPTestCase {
       )
     }
   }
+
+  func testConvertToTernaryExprNotOfferedWithComments() async throws {
+    let testClient = try await TestSourceKitLSPClient(capabilities: clientCapabilitiesWithCodeActionSupport)
+    let uri = DocumentURI(for: .swift, testName: #function)
+    let positions = testClient.openDocument(
+      """
+      func commentBeforeThenAssignmentWithDeclaration() {
+        1️⃣let result: String
+        if available {
+          // ready
+          result = "ready"
+        } else {
+          result = "waiting"
+        }2️⃣
+      }
+
+      func commentBeforeThenAssignment() {
+        3️⃣if available {
+          // ready
+          result = "ready"
+        } else {
+          result = "waiting"
+        }4️⃣
+      }
+
+      func commentBeforeElseAssignment() {
+        5️⃣if available {
+          result = "ready"
+        } else {
+          // waiting
+          result = "waiting"
+        }6️⃣
+      }
+      """,
+      uri: uri
+    )
+    for (start, end) in [("1️⃣", "2️⃣"), ("3️⃣", "4️⃣"), ("5️⃣", "6️⃣")] {
+      let result = try await testClient.send(
+        CodeActionRequest(
+          range: positions[start]..<positions[end],
+          context: .init(),
+          textDocument: TextDocumentIdentifier(uri)
+        )
+      )
+      let codeActions = try XCTUnwrap(result?.codeActions)
+      XCTAssertFalse(
+        codeActions.contains { $0.title == "Convert To Ternary Expression" },
+        "did not expect 'Convert To Ternary Expression' for range \(start)-\(end), got: \(codeActions.map(\.title))"
+      )
+    }
+  }
 }
 
 private extension CodeActionRequestResponse {
