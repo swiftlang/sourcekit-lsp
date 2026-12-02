@@ -116,7 +116,8 @@ private struct BuildTargetInfo {
   var target: BuildTarget
 
   /// The maximum depth at which this target occurs at the build graph, ie. the number of edges on the longest path
-  /// from this target to a root target (eg. an executable)
+  /// from this target to a root target (eg. an executable). If the graph contains a cycle, the edges that close the
+  /// cycle are ignored.
   var depth: Int
 
   /// The targets that depend on this target, ie. the inverse of `BuildTarget.dependencies`.
@@ -1511,28 +1512,73 @@ package actor BuildServerManager: QueueBasedMessageHandler {
 
   /// The root targets of the project have depth of 0 and all target dependencies have a greater depth than the target
   /// itself.
+  ///
+  /// If the build server reports a dependency cycle, the cycle is broken by ignoring the edges that lead back into one
+  /// of its targets. Every target still gets a depth and the invariant above holds for all edges that were not ignored.
   private func targetDepthsAndDependents(
     for buildTargets: [BuildTarget]
   ) -> (depths: [BuildTargetIdentifier: Int], dependents: [BuildTargetIdentifier: Set<BuildTargetIdentifier>]) {
-    var nonRoots: Set<BuildTargetIdentifier> = []
-    for buildTarget in buildTargets {
-      nonRoots.formUnion(buildTarget.dependencies)
-    }
     let targetsById = Dictionary(elements: buildTargets, keyedBy: \.id)
     var dependents: [BuildTargetIdentifier: Set<BuildTargetIdentifier>] = [:]
+    // The number of edges from a dependent to each target that have not been visited yet. A target is visited once
+    // this reaches 0.
+    var pendingDependents: [BuildTargetIdentifier: Int] = [:]
+    for target in targetsById.values {
+      for dependency in target.dependencies {
+        dependents[dependency, default: []].insert(target.id)
+        pendingDependents[dependency, default: 0] += 1
+      }
+    }
+    // Visit the targets in topological order, so that a target's depth is final once all of its dependents have been
+    // visited. Each edge is considered once, so this terminates even if the target graph contains a cycle.
     var depths: [BuildTargetIdentifier: Int] = [:]
-    let rootTargets = buildTargets.filter { !nonRoots.contains($0.id) }
-    var worksList: [(target: BuildTargetIdentifier, depth: Int)] = rootTargets.map { ($0.id, 0) }
-    while let (target, depth) = worksList.popLast() {
-      depths[target] = max(depths[target, default: 0], depth)
-      for dependency in targetsById[target]?.dependencies ?? [] {
-        dependents[dependency, default: []].insert(target)
-        // Check if we have already recorded this target with a greater depth, in which case visiting it again will
-        // not increase its depth or any of its children.
-        if depths[dependency, default: 0] < depth + 1 {
-          worksList.append((dependency, depth + 1))
+    var workList = targetsById.keys.filter { pendingDependents[$0, default: 0] == 0 }
+    for root in workList {
+      depths[root] = 0
+    }
+    // Targets at which a cycle was broken.
+    var cycleBreakingTargets: [BuildTargetIdentifier] = []
+    while true {
+      while let target = workList.popLast() {
+        let depth = depths[target, default: 0]
+        for dependency in targetsById[target]?.dependencies ?? [] {
+          let pending = pendingDependents[dependency, default: 0]
+          guard pending > 0 else {
+            // `dependency` has already been visited, so this edge closes a cycle. Ignore it.
+            continue
+          }
+          depths[dependency] = max(depths[dependency, default: 0], depth + 1)
+          pendingDependents[dependency] = pending - 1
+          if pending == 1 {
+            workList.append(dependency)
+          }
         }
       }
+      // All remaining targets are in or below a cycle. Break the cycle at the target that has been reached at the
+      // greatest depth, which is the target at which the cycle is entered from the acyclic part of the graph.
+      let cycleBreakingTarget = targetsById.keys.filter { pendingDependents[$0, default: 0] > 0 }.max {
+        let lhsDepth = depths[$0] ?? -1
+        let rhsDepth = depths[$1] ?? -1
+        if lhsDepth != rhsDepth {
+          return lhsDepth < rhsDepth
+        }
+        return $0.uri.stringValue > $1.uri.stringValue
+      }
+      guard let cycleBreakingTarget else {
+        break
+      }
+      cycleBreakingTargets.append(cycleBreakingTarget)
+      depths[cycleBreakingTarget] = depths[cycleBreakingTarget, default: 0]
+      pendingDependents[cycleBreakingTarget] = 0
+      workList.append(cycleBreakingTarget)
+    }
+    if !cycleBreakingTargets.isEmpty {
+      logger.error(
+        """
+        Build target graph contains dependency cycles. Ignored dependency edges into \(cycleBreakingTargets.count) \
+        targets: \(cycleBreakingTargets.prefix(5).map(\.uri.stringValue).joined(separator: ", "))
+        """
+      )
     }
     return (depths, dependents)
   }
