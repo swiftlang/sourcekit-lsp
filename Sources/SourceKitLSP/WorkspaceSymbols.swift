@@ -114,14 +114,23 @@ extension SourceKitLSPServer {
         return [:]
       }
       var occurrencesByName: [String: [SymbolOccurrence]] = [:]
-      // Qualified names are resolved per container chain rather than per name, so that names sharing a
-      // container resolve it and walk its members once. The walk visits every member of the container and
-      // of each of its extensions, which for a type like `String` is most of the cost of the request.
-      var qualifiedNamesByChain: [[String]: [(name: String, member: String)]] = [:]
+      // Items for these are labelled with their qualified name, so the client gets back the name it
+      // asked for.
+      var qualifiedNames: Set<String> = []
       for name in names {
         if Task.isCancelled { return [:] }
         if let query = QualifiedWorkspaceSymbolQuery(name) {
-          qualifiedNamesByChain[query.containerChain, default: []].append((name, query.member))
+          qualifiedNames.insert(name)
+          occurrencesByName[name] =
+            orLog("Getting occurrences of \(name)") {
+              try self.occurrences(
+                ofQualifiedName: name,
+                innermostContainer: query.containerChain.last ?? "",
+                member: query.member,
+                includeSystemSymbols: canUseGeneratedInterfaceReferenceDocument,
+                in: index
+              )
+            } ?? []
           continue
         }
         var symbols: [SymbolOccurrence] = []
@@ -133,35 +142,6 @@ extension SourceKitLSPServer {
         }
         occurrencesByName[name] = symbols
       }
-      for (chain, requested) in qualifiedNamesByChain {
-        if Task.isCancelled { return [:] }
-        let membersByName: [String: [SymbolOccurrence]] =
-          orLog("Getting members of \(chain.joined(separator: "."))") {
-            let containerUSRs = try self.containerUSRs(
-              matching: .exact(chain),
-              includeSystemSymbols: canUseGeneratedInterfaceReferenceDocument,
-              in: index
-            )
-            let members = try self.members(
-              ofContainerUSRs: containerUSRs,
-              matching: .exact(Set(requested.map(\.member))),
-              includeSystemSymbols: canUseGeneratedInterfaceReferenceDocument,
-              resolvePrimaryDefinitions: true,
-              in: index
-            )
-            return Dictionary(grouping: members, by: \.symbol.name)
-          } ?? [:]
-        for (name, member) in requested {
-          // The chain is parsed after normalizing `::` to `.`, so which separator the client used is not
-          // recoverable from it. Comparing the rebuilt name keeps a request for a C++ `Foo::bar` from also
-          // matching a Swift `Foo.bar`.
-          occurrencesByName[name] = (membersByName[member] ?? []).filter {
-            (try? QualifiedSymbolName(of: $0, in: index).qualified) == name
-          }
-        }
-      }
-      // Items for these are labelled with their qualified name, so the client gets back the name it asked for.
-      let qualifiedNames = Set(qualifiedNamesByChain.values.joined().map(\.name))
 
       var mainFiles: [DocumentURI: DocumentURI] = [:]
       if canUseGeneratedInterfaceReferenceDocument {
@@ -514,6 +494,61 @@ extension SourceKitLSPServer {
       }
     }
     return mainFiles
+  }
+
+  /// The symbols whose fully-qualified name, as built by `QualifiedSymbolName`, is `name`, whose
+  /// last components are `innermostContainer` and `member`.
+  ///
+  /// The candidates are the symbols named `member` rather than the members of the containers that
+  /// `name` names: a container such as a C++ namespace can have thousands of members, while few
+  /// symbols share a member's name. Comparing the rebuilt name checks the whole container chain,
+  /// including the separator that the client used.
+  ///
+  /// A C-family symbol is returned as its primary definition or declaration.
+  private nonisolated func occurrences(
+    ofQualifiedName name: String,
+    innermostContainer: String,
+    member: String,
+    includeSystemSymbols: Bool,
+    in index: CheckedIndex
+  ) throws -> [SymbolOccurrence] {
+    var candidates: [SymbolOccurrence] = []
+    try index.forEachCanonicalSymbolOccurrence(byName: member) { occurrence in
+      candidates.append(occurrence)
+      return true
+    }
+    var seenUSRs: Set<String> = []
+    var result: [SymbolOccurrence] = []
+    for candidate in candidates {
+      try Task.checkCancellation()
+      // A qualified name ends in the name of the symbol's direct container, which is in its
+      // relations, so a symbol in a container with another name is skipped without looking up its
+      // containers. The name of an extension isn't necessarily that of the type it extends, so a
+      // symbol in an extension is always checked in full.
+      let container = candidate.relations
+        .filter { $0.roles.contains(.childOf) && $0.symbol.kind.isContainer }
+        .sorted().first?.symbol
+      guard let container, container.kind == .extension || container.name == innermostContainer else {
+        continue
+      }
+      guard
+        !candidate.roles.contains(.accessorOf),
+        includeSystemSymbols || !candidate.location.isSystem,
+        !seenUSRs.contains(candidate.symbol.usr),
+        (try? QualifiedSymbolName(of: candidate, in: index).qualified) == name
+      else {
+        continue
+      }
+      seenUSRs.insert(candidate.symbol.usr)
+      switch candidate.symbol.language {
+      case .c, .cxx, .objc:
+        // A C-family symbol can have separate declaration and definition occurrences.
+        result.append((try? index.primaryDefinitionOrDeclarationOccurrence(ofUSR: candidate.symbol.usr)) ?? candidate)
+      case .swift:
+        result.append(candidate)
+      }
+    }
+    return result
   }
 
   /// The USRs of the containers named by `filter`, together with the extensions that declare their
