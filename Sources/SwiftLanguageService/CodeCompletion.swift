@@ -21,10 +21,14 @@ extension SwiftLanguageService {
   package func completion(_ req: CompletionRequest) async throws -> CompletionList {
     let snapshot = try documentManager.latestSnapshot(req.textDocument.uri)
 
-    let completionPos = await adjustPositionToStartOfIdentifier(req.position, in: snapshot)
+    // Clamp an out-of-range request position (eg. if the editor's document is out of sync) to the closest valid
+    // position, so that the completion position computed from it is never after the cursor.
+    let cursorIndex = snapshot.index(of: req.position)
+    let cursorPosition = snapshot.position(of: cursorIndex)
+    let completionPos = await adjustPositionToStartOfIdentifier(cursorPosition, in: snapshot)
     let tree = await syntaxTreeManager.syntaxTree(for: snapshot)
-    let requestContext = CompletionRequestContext(req: req, snapshot: snapshot, tree: tree)
-    let filterText = String(snapshot.text[snapshot.index(of: completionPos)..<snapshot.index(of: req.position)])
+    let requestContext = CompletionRequestContext(position: cursorPosition, snapshot: snapshot, tree: tree)
+    let filterText = String(snapshot.text[snapshot.index(of: completionPos)..<cursorIndex])
 
     let compileCommand = await compileCommand(for: snapshot.uri, fallbackAfterTimeout: false)
 

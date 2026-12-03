@@ -257,7 +257,8 @@ extension LineTable {
       )
       return lineSlice.startIndex
     }
-    guard let index = content.utf16.index(lineSlice.startIndex, offsetBy: utf16Column, limitedBy: lineSlice.endIndex)
+    let endOfLine = lineSlice.endIndexBeforeLineTerminator
+    guard let index = content.utf16.index(lineSlice.startIndex, offsetBy: utf16Column, limitedBy: endOfLine)
     else {
       logger.fault(
         """
@@ -265,7 +266,7 @@ extension LineTable {
         (\(callerFile, privacy: .public):\(callerLine, privacy: .public))
         """
       )
-      return lineSlice.endIndex
+      return endOfLine
     }
     return index
   }
@@ -303,7 +304,8 @@ extension LineTable {
       )
       return lineSlice.startIndex
     }
-    guard let index = content.utf8.index(lineSlice.startIndex, offsetBy: utf8Column, limitedBy: lineSlice.endIndex)
+    let endOfLine = lineSlice.endIndexBeforeLineTerminator
+    guard let index = content.utf8.index(lineSlice.startIndex, offsetBy: utf8Column, limitedBy: endOfLine)
     else {
       logger.fault(
         """
@@ -311,7 +313,7 @@ extension LineTable {
         (\(callerFile, privacy: .public):\(callerLine, privacy: .public))
         """
       )
-      return lineSlice.endIndex
+      return endOfLine
     }
 
     return index
@@ -446,8 +448,9 @@ extension LineTable {
     case .line(let line):
       lineSlice = line
     }
+    let endOfLine = lineSlice.endIndexBeforeLineTerminator
     guard
-      let stringIndex = lineSlice.utf8.index(lineSlice.startIndex, offsetBy: utf8Column, limitedBy: lineSlice.endIndex)
+      let stringIndex = lineSlice.utf8.index(lineSlice.startIndex, offsetBy: utf8Column, limitedBy: endOfLine)
     else {
       logger.fault(
         """
@@ -455,7 +458,7 @@ extension LineTable {
         (\(callerFile, privacy: .public):\(callerLine, privacy: .public))
         """
       )
-      return lineSlice.utf16.count
+      return lineSlice.utf16.distance(from: lineSlice.startIndex, to: endOfLine)
     }
     return lineSlice.utf16.distance(from: lineSlice.startIndex, to: stringIndex)
   }
@@ -483,11 +486,12 @@ extension LineTable {
     case .line(let line):
       lineSlice = line
     }
+    let endOfLine = lineSlice.endIndexBeforeLineTerminator
     guard
       let stringIndex = lineSlice.utf16.index(
         lineSlice.startIndex,
         offsetBy: utf16Column,
-        limitedBy: lineSlice.endIndex
+        limitedBy: endOfLine
       )
     else {
       logger.fault(
@@ -496,8 +500,22 @@ extension LineTable {
         (\(callerFile, privacy: .public):\(callerLine, privacy: .public))
         """
       )
-      return lineSlice.utf8.count
+      return lineSlice.utf8.distance(from: lineSlice.startIndex, to: endOfLine)
     }
     return lineSlice.utf8.distance(from: lineSlice.startIndex, to: stringIndex)
+  }
+}
+
+extension Substring {
+  /// The index after the last character of this line that is not part of its line terminator.
+  ///
+  /// A position on a line never refers to a position after the line terminator. That would be on the next line.
+  @usableFromInline
+  var endIndexBeforeLineTerminator: String.Index {
+    // Only these are line terminators, both in LSP and in `LineTable.init`. Eg. U+2028 is part of the line's content.
+    if let last, last == "\n" || last == "\r\n" || last == "\r" {
+      return index(before: endIndex)
+    }
+    return endIndex
   }
 }
