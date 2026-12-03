@@ -102,34 +102,27 @@ private func createBuildServerManager(
   return (manager, buildServer)
 }
 
-/// A build server with two top-level targets that both depend on a shared target.
-fileprivate actor SharedDependencyBuildServer: CustomBuildServer {
-  static let topLevelA = BuildTargetIdentifier(uri: try! URI(string: "test://topLevelA"))
-  static let topLevelB = BuildTargetIdentifier(uri: try! URI(string: "test://topLevelB"))
-  static let shared = BuildTargetIdentifier(uri: try! URI(string: "test://shared"))
-
+/// A build server that reports the given dependency graph and has no sources.
+fileprivate actor DependencyGraphBuildServer: CustomBuildServer {
   let inProgressRequestsTracker = CustomBuildServerInProgressRequestTracker()
+  private let dependencies: KeyValuePairs<BuildTargetIdentifier, [BuildTargetIdentifier]>
 
-  init(projectRoot: URL, connectionToSourceKitLSP: any Connection) {}
+  init(dependencies: KeyValuePairs<BuildTargetIdentifier, [BuildTargetIdentifier]>) {
+    self.dependencies = dependencies
+  }
+
+  init(projectRoot: URL, connectionToSourceKitLSP: any Connection) {
+    self.init(dependencies: [:])
+  }
 
   func workspaceBuildTargetsRequest(
     _ request: WorkspaceBuildTargetsRequest
   ) async throws -> WorkspaceBuildTargetsResponse {
-    return WorkspaceBuildTargetsResponse(targets: [
-      BuildTarget(
-        id: Self.topLevelA,
-        capabilities: BuildTargetCapabilities(),
-        languageIds: [],
-        dependencies: [Self.shared]
-      ),
-      BuildTarget(
-        id: Self.topLevelB,
-        capabilities: BuildTargetCapabilities(),
-        languageIds: [],
-        dependencies: [Self.shared]
-      ),
-      BuildTarget(id: Self.shared, capabilities: BuildTargetCapabilities(), languageIds: [], dependencies: []),
-    ])
+    return WorkspaceBuildTargetsResponse(
+      targets: dependencies.map { (id, dependencies) in
+        BuildTarget(id: id, capabilities: BuildTargetCapabilities(), languageIds: [], dependencies: dependencies)
+      }
+    )
   }
 
   func buildTargetSourcesRequest(_ request: BuildTargetSourcesRequest) -> BuildTargetSourcesResponse {
@@ -143,43 +136,73 @@ fileprivate actor SharedDependencyBuildServer: CustomBuildServer {
   }
 }
 
+private func createBuildServerManager(
+  dependencies: KeyValuePairs<BuildTargetIdentifier, [BuildTargetIdentifier]>
+) async -> BuildServerManager {
+  let dummyPath = URL(fileURLWithPath: "/")
+  let spec = BuildServerSpec(
+    kind: .injected({ _, _ in
+      LocalConnection(
+        receiverName: "DependencyGraphBuildServer",
+        handler: DependencyGraphBuildServer(dependencies: dependencies)
+      )
+    }),
+    projectRoot: dummyPath,
+    configPath: dummyPath
+  )
+  return await BuildServerManager(
+    buildServerSpec: spec,
+    toolchainRegistry: ToolchainRegistry.forTesting,
+    options: SourceKitLSPOptions(),
+    connectionToClient: DummyBuildServerManagerConnectionToClient(),
+    buildServerHooks: BuildServerHooks(),
+    createMainFilesProvider: { _, _ in nil }
+  )
+}
+
+private func target(_ name: String) -> BuildTargetIdentifier {
+  return BuildTargetIdentifier(uri: try! URI(string: "test://\(name)"))
+}
+
 final class BuildServerManagerTests: SourceKitLSPTestCase {
   func testTargetsSortedForIndexingContainEachTargetOnce() async throws {
-    let dummyPath = URL(fileURLWithPath: "/")
-    let spec = BuildServerSpec(
-      kind: .injected({ projectRoot, connectionToSourceKitLSP in
-        LocalConnection(
-          receiverName: "SharedDependencyBuildServer",
-          handler: SharedDependencyBuildServer(
-            projectRoot: projectRoot,
-            connectionToSourceKitLSP: connectionToSourceKitLSP
-          )
-        )
-      }),
-      projectRoot: dummyPath,
-      configPath: dummyPath
-    )
-    let manager = await BuildServerManager(
-      buildServerSpec: spec,
-      toolchainRegistry: ToolchainRegistry.forTesting,
-      options: SourceKitLSPOptions(),
-      connectionToClient: DummyBuildServerManagerConnectionToClient(),
-      buildServerHooks: BuildServerHooks(),
-      createMainFilesProvider: { _, _ in nil }
-    )
-
-    let sortedTargets = try await manager.targetsSortedForIndexing([
-      SharedDependencyBuildServer.shared,
-      SharedDependencyBuildServer.topLevelA,
-      SharedDependencyBuildServer.topLevelB,
+    let topLevelA = target("topLevelA")
+    let topLevelB = target("topLevelB")
+    let shared = target("shared")
+    let manager = await createBuildServerManager(dependencies: [
+      topLevelA: [shared],
+      topLevelB: [shared],
+      shared: [],
     ])
-    XCTAssertEqual(
-      sortedTargets,
-      [
-        SharedDependencyBuildServer.topLevelA, SharedDependencyBuildServer.shared,
-        SharedDependencyBuildServer.topLevelB,
-      ]
-    )
+
+    let sortedTargets = try await manager.targetsSortedForIndexing([shared, topLevelA, topLevelB])
+    XCTAssertEqual(sortedTargets, [topLevelA, shared, topLevelB])
+  }
+
+  func testDependencyCycleTerminates() async throws {
+    // `a` and `b` form a cycle. `c` is a dependency of a target in the cycle.
+    let root = target("root")
+    let a = target("a")
+    let b = target("b")
+    let c = target("c")
+    let manager = await createBuildServerManager(dependencies: [
+      root: [a],
+      a: [c, b],
+      b: [a],
+      c: [],
+    ])
+
+    // Use a timeout so that an infinite loop fails the test instead of hanging it.
+    let sortedTargets = try await withTimeout(defaultTimeoutDuration) {
+      try await manager.targetsSortedForIndexing([root, a, b, c])
+    }
+    // The cycle is broken at `a`, so `root` is indexed first and `a`'s dependencies `b` and `c` come after it.
+    XCTAssertEqual(sortedTargets, [root, a, b, c])
+
+    let dependents = try await withTimeout(defaultTimeoutDuration) {
+      await manager.targets(dependingOn: [c])
+    }
+    XCTAssertEqual(Set(dependents), [root, a, b])
   }
 
   func testMainFiles() async throws {
