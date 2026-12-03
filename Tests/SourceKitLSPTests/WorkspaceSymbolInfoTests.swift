@@ -472,4 +472,37 @@ final class WorkspaceSymbolInfoTests: XCTestCase {
     let response = try await project.testClient.send(WorkspaceSymbolInfoRequest(names: ["member()"]))
     XCTAssertEqual(response.results.count, 1)
   }
+
+  func testSymbolInfoReportsContainerNameFromIndex() async throws {
+    let project = try await IndexedSingleSwiftFileTestProject(
+      """
+      struct Outer {
+        struct Inner {
+          func 1️⃣method() {}
+          var 2️⃣property: Int { 0 }
+        }
+      }
+      func use(_ value: Outer.Inner) {
+        value.3️⃣method()
+      }
+      func 4️⃣global() {}
+      """
+    )
+
+    func containerName(at marker: String) async throws -> String? {
+      let details = try await project.testClient.send(
+        SymbolInfoRequest(textDocument: TextDocumentIdentifier(project.fileURI), position: project.positions[marker])
+      )
+      return try XCTUnwrap(details.first).containerName
+    }
+
+    let declaration = try await containerName(at: "1️⃣")
+    XCTAssertEqual(declaration, "Outer.Inner")
+    let reference = try await containerName(at: "3️⃣")
+    XCTAssertEqual(reference, "Outer.Inner")
+    let property = try await containerName(at: "2️⃣")
+    XCTAssertEqual(property, "Outer.Inner")
+    let topLevel = try await containerName(at: "4️⃣")
+    XCTAssertNil(topLevel)
+  }
 }
