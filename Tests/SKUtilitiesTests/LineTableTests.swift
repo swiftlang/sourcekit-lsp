@@ -142,8 +142,8 @@ final class LineTableTests: SourceKitLSPTestCase {
     checkUTF8OffsetOf(t1, (line: 0, utf16Column: 0), 0)
     checkUTF8OffsetOf(t1, (line: 0, utf16Column: 2), 2)
     checkUTF8OffsetOf(t1, (line: 0, utf16Column: 4), 4)
-    checkUTF8OffsetOf(t1, (line: 0, utf16Column: 5), 5)
-    checkUTF8OffsetOf(t1, (line: 0, utf16Column: 6), 5)  // Recovers to end of line 0
+    checkUTF8OffsetOf(t1, (line: 0, utf16Column: 5), 4)  // Recovers to end of line 0, before the newline
+    checkUTF8OffsetOf(t1, (line: 0, utf16Column: 6), 4)  // Recovers to end of line 0, before the newline
     checkUTF8OffsetOf(t1, (line: 1, utf16Column: 0), 5)
     checkUTF8OffsetOf(t1, (line: 1, utf16Column: 4), 9)
     checkUTF8OffsetOf(t1, (line: 2, utf16Column: 0), 10)
@@ -152,8 +152,8 @@ final class LineTableTests: SourceKitLSPTestCase {
     checkUTF8OffsetOf(t1, (line: 3, utf16Column: 0), 14)  // Recovers to end of source file
 
     checkUTF16ColumnAt(t1, (line: 0, utf8Column: 4), 4)
-    checkUTF16ColumnAt(t1, (line: 0, utf8Column: 5), 5)
-    checkUTF16ColumnAt(t1, (line: 0, utf8Column: 6), 5)  // Recovers to end of line 0
+    checkUTF16ColumnAt(t1, (line: 0, utf8Column: 5), 4)  // Recovers to end of line 0, before the newline
+    checkUTF16ColumnAt(t1, (line: 0, utf8Column: 6), 4)  // Recovers to end of line 0, before the newline
     checkUTF16ColumnAt(t1, (line: 2, utf8Column: 0), 0)
     checkUTF16ColumnAt(t1, (line: 3, utf8Column: 0), 0)  // Line out of bounds, so keeps column
 
@@ -173,10 +173,10 @@ final class LineTableTests: SourceKitLSPTestCase {
 
     checkUTF8OffsetOf(t2, (line: 0, utf16Column: 0), 0)
     checkUTF8OffsetOf(t2, (line: 0, utf16Column: 5), 15)
-    checkUTF8OffsetOf(t2, (line: 0, utf16Column: 6), 16)
+    checkUTF8OffsetOf(t2, (line: 0, utf16Column: 6), 15)  // Recovers to end of line 0, before the newline
     checkUTF8OffsetOf(t2, (line: 1, utf16Column: 1), 19)
-    checkUTF8OffsetOf(t2, (line: 1, utf16Column: 6), 32)
-    checkUTF8OffsetOf(t2, (line: 1, utf16Column: 7), 32)  // Recovers to end of line 1
+    checkUTF8OffsetOf(t2, (line: 1, utf16Column: 5), 31)
+    checkUTF8OffsetOf(t2, (line: 1, utf16Column: 7), 31)  // Recovers to end of line 1, before the newline
     checkUTF8OffsetOf(t2, (line: 2, utf16Column: 0), 32)
     checkUTF8OffsetOf(t2, (line: 2, utf16Column: 2), 36)
     checkUTF8OffsetOf(t2, (line: 2, utf16Column: 4), 40)
@@ -185,6 +185,52 @@ final class LineTableTests: SourceKitLSPTestCase {
     checkUTF16ColumnAt(t2, (line: 0, utf8Column: 3), 1)
     checkUTF16ColumnAt(t2, (line: 0, utf8Column: 15), 5)
     checkUTF16ColumnAt(t2, (line: 2, utf8Column: 4), 2)
+
+    let t3 = LineTable("ab\r\ncd")
+    checkUTF8OffsetOf(t3, (line: 0, utf16Column: 2), 2)
+    checkUTF8OffsetOf(t3, (line: 0, utf16Column: 3), 2)  // Recovers to end of line 0, before the CRLF
+    checkUTF8OffsetOf(t3, (line: 0, utf16Column: 4), 2)  // Recovers to end of line 0, before the CRLF
+    checkUTF8OffsetOf(t3, (line: 1, utf16Column: 0), 4)
+    checkUTF16ColumnAt(t3, (line: 0, utf8Column: 4), 2)  // Recovers to end of line 0, before the CRLF
+  }
+
+  func testPositionsPastEndOfLineRecoverToEndOfThatLine() throws {
+    let texts = [
+      "", "a", "ab\ncd", "ab\ncd\n", "ab\r\ncd\r\n", "a\rb\r", "\n\n", "a\n\r\n\rb", "こん\nに\n",
+      // U+2028, U+0085 and form feed are not line terminators, so they are part of the line's content.
+      "a\u{2028}b\n", "a\u{2028}", "a\u{85}\n", "a\u{0C}",
+    ]
+    for text in texts {
+      let table = LineTable(text)
+      for line in 0..<table.lineCount {
+        let lineSlice = try XCTUnwrap(table.line(at: line))
+        var lineContent = lineSlice
+        if let last = lineContent.last, last == "\r\n" || last == "\n" || last == "\r" {
+          lineContent = lineContent.dropLast()
+        }
+        let utf16Length = lineContent.utf16.count
+        let utf8Length = lineContent.utf8.count
+        let context = "\(text.debugDescription) line \(line)"
+        for column in 0...(max(utf16Length, utf8Length) + 3) {
+          XCTAssertEqual(
+            table.stringIndexOf(line: line, utf16Column: column),
+            text.utf16.index(lineSlice.startIndex, offsetBy: min(column, utf16Length)),
+            "\(context) UTF-16 column \(column)"
+          )
+          XCTAssertEqual(
+            table.stringIndexOf(line: line, utf8Column: column),
+            text.utf8.index(lineSlice.startIndex, offsetBy: min(column, utf8Length)),
+            "\(context) UTF-8 column \(column)"
+          )
+          if column >= utf8Length {
+            XCTAssertEqual(table.utf16ColumnAt(line: line, utf8Column: column), utf16Length, "\(context) \(column)")
+          }
+          if column >= utf16Length {
+            XCTAssertEqual(table.utf8ColumnAt(line: line, utf16Column: column), utf8Length, "\(context) \(column)")
+          }
+        }
+      }
+    }
   }
 
   func testLineTableEditing() {

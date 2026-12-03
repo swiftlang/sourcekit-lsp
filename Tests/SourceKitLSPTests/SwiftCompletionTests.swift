@@ -527,6 +527,24 @@ final class SwiftCompletionTests: SourceKitLSPTestCase {
     }
   }
 
+  func testCompletionPositionPastLineEndBeforeIdentifier() async throws {
+    let testClient = try await TestSourceKitLSPClient()
+    let uri = DocumentURI(for: .swift)
+    testClient.openDocument("let x = 1\nfunc foo() {}", uri: uri)
+    // The position is past the end of the line. It refers to the end of that line, not to `func` on the next line.
+    let completions = try await testClient.send(
+      CompletionRequest(textDocument: TextDocumentIdentifier(uri), position: Position(line: 0, utf16index: 50))
+    )
+    XCTAssertFalse(completions.items.isEmpty)
+    for item in completions.items {
+      guard case .textEdit(let edit) = item.textEdit else {
+        XCTFail("Expected a text edit for \(item.label)")
+        continue
+      }
+      XCTAssertEqual(edit.range.upperBound, Position(line: 0, utf16index: 9), "\(item.label)")
+    }
+  }
+
   func testCompletionPositionServerFilter() async throws {
     try await SkipUnless.sourcekitdSupportsPlugin()
 
@@ -1910,6 +1928,18 @@ final class SwiftCompletionTests: SourceKitLSPTestCase {
     )
     let completion = try XCTUnwrap(completions.items.only)
     XCTAssertEqual(completion.textEdit, .textEdit(TextEdit(range: Range(positions["1️⃣"]), newText: ")")))
+
+    // At the end of the file, there is no character after the cursor to check for a closing parenthesis.
+    let endOfFileUri = DocumentURI(for: .swift)
+    let endOfFilePositions = testClient.openDocument("func foo() {}\nfoo(1️⃣", uri: endOfFileUri)
+    let endOfFileCompletions = try await testClient.send(
+      CompletionRequest(textDocument: TextDocumentIdentifier(endOfFileUri), position: endOfFilePositions["1️⃣"])
+    )
+    let endOfFileCompletion = try XCTUnwrap(endOfFileCompletions.items.only)
+    XCTAssertEqual(
+      endOfFileCompletion.textEdit,
+      .textEdit(TextEdit(range: Range(endOfFilePositions["1️⃣"]), newText: ")"))
+    )
   }
 
   func testArgumentCompletionReplacesExistingClosingParenthesis() async throws {
