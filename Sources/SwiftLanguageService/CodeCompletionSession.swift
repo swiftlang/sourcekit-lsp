@@ -558,7 +558,7 @@ class CodeCompletionSession {
         insertText += ")"
 
         let requestIndex = snapshot.index(of: requestContext.cursorPosition)
-        if snapshot.text[requestIndex] == ")",
+        if requestIndex < snapshot.text.endIndex, snapshot.text[requestIndex] == ")",
           let nextIndex = snapshot.text.index(requestIndex, offsetBy: 1, limitedBy: snapshot.text.endIndex)
         {
           // Now, in case the editor already added the matching closing parenthesis, replace it by the parenthesis we
