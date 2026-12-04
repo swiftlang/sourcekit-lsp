@@ -1547,25 +1547,44 @@ extension SourceKitLSPServer {
       throw ResponseError.workspaceNotOpen(uri)
     }
 
+    let buildServerManager = workspace.buildServerManager
+    func buildSettings(in target: BuildTargetIdentifier?) async -> FileBuildSettings? {
+      await buildServerManager.buildSettingsInferredFromMainFile(
+        for: uri,
+        target: target,
+        language: nil,
+        fallbackAfterTimeout: request.allowFallbackSettings
+      )
+    }
+
+    // The target to ask for build settings in, and the target the build settings are for.
+    let settingsTarget: BuildTargetIdentifier?
     let target: BuildTargetIdentifier?
+    var settings: FileBuildSettings? = nil
     if let requestedTarget = request.target {
-      target = BuildTargetIdentifier(uri: requestedTarget)
+      settingsTarget = BuildTargetIdentifier(uri: requestedTarget)
+      target = settingsTarget
+    } else if await buildServerManager.buildServerPicksCanonicalTarget {
+      // The build server picks the canonical target and names it in its answer.
+      settingsTarget = nil
+      settings = await buildSettings(in: nil)
+      target = settings?.target
     } else {
-      target = await workspace.buildServerManager.canonicalTargetIncludingMainFile(for: uri, language: nil)
+      settingsTarget = await buildServerManager.canonicalTargetIncludingMainFile(for: uri, language: nil)
+      target = settingsTarget
     }
     let didPrepareTarget: Bool?
     if request.prepareTarget, let target, let semanticIndexManager = await workspace.semanticIndexManager {
       didPrepareTarget = await semanticIndexManager.prepareTargetsForSourceKitOptions(target: target)
+      // Preparation can change the target's build settings.
+      settings = nil
     } else {
       didPrepareTarget = nil
     }
-    let buildSettings = await workspace.buildServerManager.buildSettingsInferredFromMainFile(
-      for: request.textDocument.uri,
-      target: target,
-      language: nil,
-      fallbackAfterTimeout: request.allowFallbackSettings
-    )
-    guard let buildSettings else {
+    if settings == nil {
+      settings = await buildSettings(in: settingsTarget)
+    }
+    guard let buildSettings = settings else {
       throw ResponseError.unknown("Unable to determine build settings")
     }
     return SourceKitOptionsResponse(
