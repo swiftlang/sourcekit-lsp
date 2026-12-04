@@ -98,13 +98,24 @@ package final class CheckedIndex {
     self.checker = IndexOutOfDateChecker(checkLevel: checkLevel)
   }
 
+  /// The USR under which the index records the symbol identified by `usr`.
+  ///
+  /// sourcekitd's cursor info identifies a member of a synthesized extension, e.g. `sorted()` in `[3, 1].sorted()`, as
+  /// `<USR>::SYNTHESIZED::<receiver USR>`, while the index records it as `<USR>`.
+  package static func indexedUSR(_ usr: String) -> String {
+    guard let separator = usr.range(of: "::SYNTHESIZED::") else {
+      return usr
+    }
+    return String(usr[..<separator.lowerBound])
+  }
+
   @discardableResult
   package func forEachSymbolOccurrence(
     byUSR usr: String,
     roles: SymbolRole,
     _ body: (SymbolOccurrence) -> Bool
   ) throws -> Bool {
-    try index.forEachSymbolOccurrence(byUSR: usr, roles: roles) { occurrence in
+    try index.forEachSymbolOccurrence(byUSR: Self.indexedUSR(usr), roles: roles) { occurrence in
       guard self.checker.isUpToDate(occurrence.location) else {
         return true  // continue
       }
@@ -113,11 +124,13 @@ package final class CheckedIndex {
   }
 
   package func occurrences(ofUSR usr: String, roles: SymbolRole) throws -> [SymbolOccurrence] {
-    return try index.occurrences(ofUSR: usr, roles: roles).filter { checker.isUpToDate($0.location) }
+    return try index.occurrences(ofUSR: Self.indexedUSR(usr), roles: roles).filter { checker.isUpToDate($0.location) }
   }
 
   package func occurrences(relatedToUSR usr: String, roles: SymbolRole) throws -> [SymbolOccurrence] {
-    return try index.occurrences(relatedToUSR: usr, roles: roles).filter { checker.isUpToDate($0.location) }
+    return try index.occurrences(relatedToUSR: Self.indexedUSR(usr), roles: roles).filter {
+      checker.isUpToDate($0.location)
+    }
   }
 
   @discardableResult package func forEachCanonicalSymbolOccurrence(

@@ -329,13 +329,15 @@ extension SourceKitLSPServer {
 
     let usrsToRename = try overridingAndOverriddenUsrs(of: usr, index: index)
     let occurrencesToRename = try usrsToRename.flatMap { try index.occurrences(ofUSR: $0, roles: renameRoles) }
+    // The language service may report a `::SYNTHESIZED::` USR, which the index records without its suffix.
+    let indexedUSR = CheckedIndex.indexedUSR(usr)
     for occurrence in occurrencesToRename {
       guard let uri = occurrence.location.uri else { continue }
 
       // Determine whether we should add the location produced by the index to those that will be renamed, or if it has
       // already been handled by the set provided by the AST.
       if changes[uri] != nil {
-        if occurrence.symbol.usr == usr {
+        if occurrence.symbol.usr == indexedUSR {
           // If the language server's rename function already produced AST-based locations for this symbol, no need to
           // perform an indexed rename for it.
           continue
