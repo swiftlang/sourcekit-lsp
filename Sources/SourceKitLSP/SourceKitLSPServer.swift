@@ -1672,12 +1672,33 @@ extension SourceKitLSPServer {
   }
 
   /// Forwards a SymbolInfoRequest to the appropriate toolchain service for this document.
+  ///
+  /// Symbols the language service returns without a `containerName` get the one `workspace/symbolInfo` reports for
+  /// the same symbol, looked up in the index by USR.
   func symbolInfo(
     _ req: SymbolInfoRequest,
     workspace: Workspace,
     languageService: any LanguageService
   ) async throws -> [SymbolDetails] {
-    return try await languageService.symbolInfo(req)
+    let details = try await languageService.symbolInfo(req)
+    guard details.contains(where: { $0.containerName == nil && $0.usr != nil }),
+      let index = await workspace.index(checkedFor: .deletedFiles)
+    else {
+      return details
+    }
+    return details.map { symbol in
+      guard symbol.containerName == nil, let usr = symbol.usr else {
+        return symbol
+      }
+      var symbol = symbol
+      symbol.containerName = orLog("Getting container name of \(usr)") {
+        guard let occurrence = try index.primaryDefinitionOrDeclarationOccurrence(ofUSR: usr) else {
+          return nil
+        }
+        return try QualifiedSymbolName(of: occurrence, in: index).containerName
+      }
+      return symbol
+    }
   }
 
   func documentSymbolHighlight(
