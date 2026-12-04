@@ -21,10 +21,10 @@ struct CompletionRequestContext {
   let identifierEndPosition: Position?
   let followingCallContext: FollowingCallContext
 
-  init(req: CompletionRequest, snapshot: DocumentSnapshot, tree: SourceFileSyntax) {
-    self.cursorPosition = req.position
-    self.identifierEndPosition = findEndOfIdentifier(position: req.position, snapshot: snapshot, tree: tree)
-    self.followingCallContext = findFollowingCallContext(position: req.position, snapshot: snapshot, tree: tree)
+  init(position: Position, snapshot: DocumentSnapshot, tree: SourceFileSyntax) {
+    self.cursorPosition = position
+    self.identifierEndPosition = findEndOfIdentifier(position: position, snapshot: snapshot, tree: tree)
+    self.followingCallContext = findFollowingCallContext(position: position, snapshot: snapshot, tree: tree)
   }
 }
 
