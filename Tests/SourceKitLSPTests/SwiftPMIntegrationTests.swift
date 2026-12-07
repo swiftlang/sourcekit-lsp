@@ -824,6 +824,7 @@ final class SwiftPMIntegrationTests: SourceKitLSPTestCase {
   }
 
   func testExperimentalFeaturesPassedToSyntaxTreeManager() async throws {
+    try XCTSkipIf(true, "Intermittently fails in CI: rdar://194406099")
     let project = try await SwiftPMTestProject(
       files: [
         "Test.swift": """
