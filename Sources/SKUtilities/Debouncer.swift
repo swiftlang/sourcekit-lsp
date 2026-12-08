@@ -38,6 +38,9 @@ package actor Debouncer<Parameter: Sendable> {
   /// indefinitely debounce if a new `scheduleCall` is made every 0.4s but we debounce for 0.5s.
   private var inProgressData: (parameter: Parameter, targetDate: ContinuousClock.Instant, task: Task<Void, Never>)?
 
+  /// A task that finishes once all calls to `makeCall` made so far have finished.
+  private var allCallsFinished: Task<Void, Never>?
+
   package init(
     debounceDuration: Duration,
     combineResults: @escaping (Parameter, Parameter) -> Parameter,
@@ -74,13 +77,20 @@ package actor Debouncer<Parameter: Sendable> {
   }
 
   /// If any debounced calls are in progress, make them now, even if the debounce duration hasn't expired yet.
+  ///
+  /// Returns once all calls to `makeCall` made before this function was called have finished,
+  /// including calls made because the debounce duration expired.
   package func flush() async {
-    guard let inProgressDataValue = inProgressData else {
-      return
+    if let inProgressDataValue = inProgressData {
+      inProgressData = nil
+      let parameter = inProgressDataValue.parameter
+      let previousCalls = allCallsFinished
+      allCallsFinished = Task {
+        await makeCall(parameter)
+        await previousCalls?.value
+      }
     }
-    inProgressData = nil
-    let parameter = inProgressDataValue.parameter
-    await makeCall(parameter)
+    await allCallsFinished?.value
   }
 }
 
