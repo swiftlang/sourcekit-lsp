@@ -90,4 +90,29 @@ final class DebouncerTests: XCTestCase {
     makeCallContinuation!.resume()
     try await fulfillmentOfOrThrow(makeCallCompleted)
   }
+
+  /// Tests that `flush` waits for a call to `makeCall` that is in progress because the debounce
+  /// duration expired.
+  func testFlushWaitsForCallInProgress() async throws {
+    let makeCallStarted = self.expectation(description: "makeCallStarted")
+    let allowMakeCallToFinish = MultiEntrySemaphore(name: "makeCall may finish")
+    nonisolated(unsafe) var makeCallFinished = false
+
+    let debouncer = Debouncer<Void>(debounceDuration: .zero) {
+      makeCallStarted.fulfill()
+      await allowMakeCallToFinish.waitOrXCTFail()
+      makeCallFinished = true
+    }
+
+    await debouncer.scheduleCall()
+    // Wait until the debouncer has made the call because the debounce duration expired.
+    try await fulfillmentOfOrThrow(makeCallStarted)
+    // Let the call finish only after `flush` had the chance to return.
+    Task {
+      try? await Task.sleep(for: .milliseconds(100))
+      allowMakeCallToFinish.signal()
+    }
+    await debouncer.flush()
+    XCTAssertTrue(makeCallFinished, "flush returned while a call to makeCall was in progress")
+  }
 }
