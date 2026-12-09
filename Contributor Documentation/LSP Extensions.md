@@ -265,6 +265,37 @@ export interface DoccDocumentationResponse {
 }
 ```
 
+## `sourcekit/textDocument/inactiveRegions`
+
+Request that returns the regions of a document that are excluded from compilation by conditional compilation
+directives, such as the bodies of inactive `#if` clauses. Editors typically render these regions dimmed.
+
+The conditions are evaluated against the document's build settings. While SourceKit-LSP only has fallback build
+settings for the document, the result is empty. Clients should send the request again when they receive a
+`workspace/diagnostic/refresh` request, which SourceKit-LSP sends when the build settings of a document change.
+
+SourceKit-LSP will advertise `sourcekit/textDocument/inactiveRegions` in its experimental server capabilities if it
+supports it.
+
+- params: `InactiveRegionsParams`
+- result: `InactiveRegionsResponse`
+
+```ts
+export interface InactiveRegionsParams {
+  /**
+   * The document to compute inactive regions for.
+   */
+  textDocument: TextDocumentIdentifier;
+}
+
+export interface InactiveRegionsResponse {
+  /**
+   * The inactive regions in the document, in source order.
+   */
+  regions: Range[];
+}
+```
+
 ## `textDocument/symbolInfo`
 
 Request for semantic information about the symbol at a given location.
