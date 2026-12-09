@@ -264,6 +264,41 @@ final class BuildServerTests: SourceKitLSPTestCase {
     XCTAssertEqual(refreshedDiags.diagnostics.count, 2)
   }
 
+  func testNoInactiveRegionsUntilBuildServerProvidesSettings() async throws {
+    let project = try await CustomBuildServerTestProject(
+      files: [
+        "test.swift": """
+        #if FOO
+        func foo() {}
+        #else
+        1️⃣func other() {}2️⃣
+        #endif
+        """
+      ],
+      buildServer: TestBuildServer.self
+    )
+    let (uri, positions) = try project.openDocument("test.swift")
+    let request = InactiveRegionsRequest(textDocument: TextDocumentIdentifier(uri))
+
+    let fallbackResponse = try await project.testClient.send(request)
+    XCTAssertEqual(fallbackResponse.regions, [])
+
+    let fallbackSettings = try XCTUnwrap(
+      fallbackBuildSettings(for: uri, language: .swift, options: SourceKitLSPOptions.FallbackBuildSystemOptions())
+    )
+    try await project.buildServer().setBuildSettings(
+      for: uri,
+      to: TextDocumentSourceKitOptionsResponse(
+        compilerArguments: fallbackSettings.compilerArguments + ["-DFOO"],
+        workingDirectory: fallbackSettings.workingDirectory
+      )
+    )
+    try await repeatUntilExpectedResult {
+      let response = try await project.testClient.send(request)
+      return response.regions == [positions["1️⃣"]..<positions["2️⃣"]]
+    }
+  }
+
   func testOpenDocumentMovesToToolchainReportedAfterOpen() async throws {
     // The preferred toolchain, which is used while the build server doesn't report a toolchain for the target. Its
     // sourcekitd doesn't exist, so it can't provide any functionality.
