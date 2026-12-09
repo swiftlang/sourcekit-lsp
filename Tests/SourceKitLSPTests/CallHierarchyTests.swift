@@ -13,6 +13,7 @@
 @_spi(SourceKitLSP) import LanguageServerProtocol
 import SKLogging
 import SKTestSupport
+import SemanticIndex
 import SwiftExtensions
 import TSCBasic
 @_spi(SourceKitLSP) import ToolsProtocolsSwiftExtensions
@@ -979,5 +980,47 @@ final class CallHierarchyTests: SourceKitLSPTestCase {
         )
       ]
     )
+  }
+
+  func testIncomingCallFromMacroGeneratedUniqueType() async throws {
+    // `#Preview` and other macros put their code in a type named with `makeUniqueName`. That mangled name should not
+    // show up as the container of the caller.
+    let project = try await SwiftPMTestProject(
+      files: [
+        "MyMacros/MyMacros.swift": SwiftPMTestProject.minimalMacroPluginSource(expansions: [
+          .init(
+            typeName: "GenerateCallerMacro",
+            role: "declaration",
+            expandedSource: "struct $s13MyMacroClient6callerfMf_6CallerfMu_ { func makeCall() { foo() } }"
+          )
+        ]),
+        "MyMacroClient/MyMacroClient.swift": """
+        @freestanding(declaration)
+        macro generateCaller() = #externalMacro(module: "MyMacros", type: "GenerateCallerMacro")
+
+        func 1️⃣foo() {}
+
+        #generateCaller()
+        """,
+      ],
+      manifest: SwiftPMTestProject.minimalMacroPackageManifest,
+      enableBackgroundIndexing: true
+    )
+    let (uri, positions) = try project.openDocument("MyMacroClient.swift")
+    let prepare = try await project.testClient.send(
+      CallHierarchyPrepareRequest(textDocument: TextDocumentIdentifier(uri), position: positions["1️⃣"])
+    )
+    let initialItem = try XCTUnwrap(prepare?.only)
+    let calls = try await project.testClient.send(CallHierarchyIncomingCallsRequest(item: initialItem))
+    XCTAssertEqual(calls?.map(\.from.name), ["makeCall()"])
+  }
+
+  func testIsMacroUniqueName() {
+    XCTAssertTrue(CheckedIndex.isMacroUniqueName("$s13MyMacroClient6callerfMf_6CallerfMu_"))
+    XCTAssertTrue(CheckedIndex.isMacroUniqueName("$s13MyMacroClient6callerfMf_6CallerfMu12_"))
+    XCTAssertTrue(CheckedIndex.isMacroUniqueName("$e13MyMacroClient6callerfMf_6CallerfMu_"))
+    XCTAssertFalse(CheckedIndex.isMacroUniqueName("$s13MyMacroClient6callerfMf_"))
+    XCTAssertFalse(CheckedIndex.isMacroUniqueName("$s13MyMacroClient6callerfMf_6CallerfMu٣_"))
+    XCTAssertFalse(CheckedIndex.isMacroUniqueName("ContentView"))
   }
 }

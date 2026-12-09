@@ -307,13 +307,30 @@ package final class CheckedIndex {
       containerDefinition = occurrence
       return false  // stop iteration
     }
+    // A macro-generated unique name is not something the user wrote or can spell, so leave it out.
+    let ownName = Self.isMacroUniqueName(containerSymbol.name) ? [] : [containerSymbol.name]
     if let containerDefinition {
-      result = try self.containerNames(of: containerDefinition) + [containerSymbol.name]
+      result = try self.containerNames(of: containerDefinition) + ownName
     } else {
-      result = [containerSymbol.name]
+      result = ownName
     }
     containerNamesCache[containerSymbol.usr] = result
     return result
+  }
+
+  /// Whether `name` was created by `MacroExpansionContext.makeUniqueName`, e.g. the type that `#Preview` expands
+  /// to. Such names are manglings that end in `fMu_` or `fMu<index>_`.
+  ///
+  /// Keep in sync with `MacroDecl::isUniqueMacroName` in the Swift compiler.
+  package static func isMacroUniqueName(_ name: String) -> Bool {
+    guard name.hasPrefix("$s") || name.hasPrefix("$e"), name.hasSuffix("_") else {
+      return false
+    }
+    var rest = name.dropLast()
+    while let last = rest.last, last.isASCII, last.isNumber {
+      rest = rest.dropLast()
+    }
+    return rest.hasSuffix("fMu")
   }
 }
 
