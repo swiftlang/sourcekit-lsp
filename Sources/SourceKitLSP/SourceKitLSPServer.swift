@@ -794,6 +794,8 @@ extension SourceKitLSPServer: QueueBasedMessageHandler {
       await request.reply { try await workspaceSymbolInfo(request.params) }
     case let request as RequestAndReply<WorkspaceSymbolResolveRequest>:
       await request.reply { try await workspaceSymbolResolve(request.params) }
+    case let request as RequestAndReply<WorkspaceSymbolsForUSRsRequest>:
+      await request.reply { try await symbols(forUSRs: request.params.usrs) }
     case let request as RequestAndReply<WorkspaceSymbolsRequest>:
       await request.reply { try await workspaceSymbols(request.params) }
     case let request as RequestAndReply<WorkspaceTestsRequest>:
@@ -1088,6 +1090,7 @@ extension SourceKitLSPServer {
     addCapabilities(SynchronizeRequest.method, ["version": 1])
     addCapabilities(WorkspaceSymbolNamesRequest.method, ["version": 2])
     addCapabilities(WorkspaceSymbolInfoRequest.method, ["version": 2])
+    addCapabilities(WorkspaceSymbolsForUSRsRequest.method, ["version": 1])
     addCapabilities(WorkspaceReferencesRequest.method, ["version": 1])
     addCapabilities(WorkspaceMembersRequest.method, ["version": 1])
     if let toolchain = await toolchainRegistry.preferredToolchain(containing: [\.swiftc]), toolchain.swiftPlay != nil {

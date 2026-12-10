@@ -252,6 +252,8 @@ package enum MessageHandlingDependencyTracker: QueueBasedMessageHandlerDependenc
       self = .freestanding
     case is WorkspaceSymbolResolveRequest:
       self = .freestanding
+    case is WorkspaceSymbolsForUSRsRequest:
+      self = .freestanding
     case is WorkspaceSymbolsRequest:
       self = .freestanding
     case is WorkspaceTestsRequest:

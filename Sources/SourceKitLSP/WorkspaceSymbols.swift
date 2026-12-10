@@ -371,41 +371,21 @@ extension SourceKitLSPServer {
     referenceDocumentMainFile: DocumentURI?,
     useQualifiedName: Bool = false
   ) throws -> WorkspaceSymbolItem? {
-    let qualifiedName = try QualifiedSymbolName(of: symbolOccurrence, in: index)
-
-    // For qualified queries, put the qualified name in the label (which clients filter against) and drop the
-    // now-redundant container name.
-    let name: String
-    let displayContainerName: String?
-    if useQualifiedName, qualifiedName.containerName != nil {
-      name = qualifiedName.qualified
-      displayContainerName = nil
-    } else {
-      name = symbolOccurrence.symbol.name
-      displayContainerName = qualifiedName.containerName
+    if referenceDocumentMainFile != nil {
+      return try workspaceSymbol(
+        for: symbolOccurrence,
+        in: index,
+        copiedFileMap: copiedFileMap,
+        referenceDocumentMainFile: referenceDocumentMainFile,
+        useQualifiedName: useQualifiedName
+      ).map(WorkspaceSymbolItem.workspaceSymbol)
     }
 
-    if let referenceDocumentMainFile {
-      let interfaceURI = try Self.generatedInterfaceURI(of: symbolOccurrence, mainFile: referenceDocumentMainFile)
-      let usr = symbolOccurrence.symbol.usr
-      // Include the interface path and module name in `data` so clients can render the candidate without
-      // parsing the opaque location URI.
-      let data = SourceKitWorkspaceSymbolData(
-        usr: usr,
-        interfaceURI: symbolOccurrence.location.uri,
-        moduleName: symbolOccurrence.location.moduleName
-      )
-      return WorkspaceSymbolItem.workspaceSymbol(
-        WorkspaceSymbol(
-          name: name,
-          kind: symbolOccurrence.symbol.kind.asLspSymbolKind(),
-          containerName: displayContainerName,
-          location: .uri(.init(uri: interfaceURI)),
-          data: data.encodeToLSPAny()
-        )
-      )
-    }
-
+    let (name, containerName) = try Self.displayName(
+      of: symbolOccurrence,
+      in: index,
+      useQualifiedName: useQualifiedName
+    )
     guard let symbolLocation = symbolOccurrence.location.lspLocation else { return nil }
     let location = symbolLocation.adjusted(for: copiedFileMap)
     return WorkspaceSymbolItem.symbolInformation(
@@ -414,9 +394,126 @@ extension SourceKitLSPServer {
         kind: symbolOccurrence.symbol.kind.asLspSymbolKind(),
         deprecated: nil,
         location: location,
-        containerName: displayContainerName
+        containerName: containerName
       )
     )
+  }
+
+  /// Map a `SymbolOccurrence` from the index to a `WorkspaceSymbol` whose `data` is a `SourceKitWorkspaceSymbolData`
+  /// carrying its USR, or `nil` if it has no representable location.
+  ///
+  /// - Parameter referenceDocumentMainFile: The project file whose build settings are used to open the symbol's
+  ///   generated interface. If non-`nil`, the symbol's location is the URI of that
+  ///   `sourcekit-lsp://generated-swift-interface` reference document, without a range, and `data` also carries
+  ///   the interface file and module name. Only pass a value when the client supports both
+  ///   `workspace/getReferenceDocument` and `workspaceSymbol/resolve`.
+  /// - Parameter useQualifiedName: See ``workspaceSymbolItem(for:in:copiedFileMap:referenceDocumentMainFile:useQualifiedName:)``.
+  private nonisolated func workspaceSymbol(
+    for symbolOccurrence: SymbolOccurrence,
+    in index: CheckedIndex,
+    copiedFileMap: CopiedFileMap,
+    referenceDocumentMainFile: DocumentURI?,
+    useQualifiedName: Bool = false
+  ) throws -> WorkspaceSymbol? {
+    let (name, containerName) = try Self.displayName(
+      of: symbolOccurrence,
+      in: index,
+      useQualifiedName: useQualifiedName
+    )
+    let kind = symbolOccurrence.symbol.kind.asLspSymbolKind()
+    let usr = symbolOccurrence.symbol.usr
+
+    if let referenceDocumentMainFile {
+      let interfaceURI = try Self.generatedInterfaceURI(of: symbolOccurrence, mainFile: referenceDocumentMainFile)
+      // Include the interface path and module name in `data` so clients can render the candidate without
+      // parsing the opaque location URI.
+      let data = SourceKitWorkspaceSymbolData(
+        usr: usr,
+        interfaceURI: symbolOccurrence.location.uri,
+        moduleName: symbolOccurrence.location.moduleName
+      )
+      return WorkspaceSymbol(
+        name: name,
+        kind: kind,
+        containerName: containerName,
+        location: .uri(.init(uri: interfaceURI)),
+        data: data.encodeToLSPAny()
+      )
+    }
+
+    guard let symbolLocation = symbolOccurrence.location.lspLocation else { return nil }
+    return WorkspaceSymbol(
+      name: name,
+      kind: kind,
+      containerName: containerName,
+      location: .location(symbolLocation.adjusted(for: copiedFileMap)),
+      data: SourceKitWorkspaceSymbolData(usr: usr, interfaceURI: nil, moduleName: nil).encodeToLSPAny()
+    )
+  }
+
+  /// The `name` and `containerName` to report for `symbolOccurrence`.
+  ///
+  /// For qualified queries, the qualified name goes in the label (which clients filter against) and the
+  /// now-redundant container name is dropped.
+  private nonisolated static func displayName(
+    of symbolOccurrence: SymbolOccurrence,
+    in index: CheckedIndex,
+    useQualifiedName: Bool
+  ) throws -> (name: String, containerName: String?) {
+    let qualifiedName = try QualifiedSymbolName(of: symbolOccurrence, in: index)
+    if useQualifiedName, qualifiedName.containerName != nil {
+      return (qualifiedName.qualified, nil)
+    }
+    return (symbolOccurrence.symbol.name, qualifiedName.containerName)
+  }
+
+  /// The symbols with the given USRs at their primary definition or declaration, in the order of `usrs` and
+  /// without duplicates. USRs that no workspace's index knows are omitted.
+  func symbols(forUSRs usrs: [String]) async throws -> [WorkspaceSymbol] {
+    let uniqueUSRs = usrs.reduce(into: [String]()) { result, usr in
+      if !result.contains(usr) { result.append(usr) }
+    }
+    // Bound here rather than read inside the closure, which is not isolated to the server.
+    let canUseGeneratedInterfaceReferenceDocument = self.canUseGeneratedInterfaceReferenceDocument
+    let symbolsPerWorkspace = await workspaces.concurrentMap { workspace -> [String: WorkspaceSymbol] in
+      guard let index = await workspace.index(checkedFor: .deletedFiles) else {
+        return [:]
+      }
+      var occurrences: [String: SymbolOccurrence] = [:]
+      for usr in uniqueUSRs {
+        if Task.isCancelled { return [:] }
+        occurrences[usr] = orLog("Getting primary definition of \(usr)") {
+          try index.primaryDefinitionOrDeclarationOccurrence(ofUSR: usr)
+        }
+      }
+      var mainFiles: [DocumentURI: DocumentURI] = [:]
+      if canUseGeneratedInterfaceReferenceDocument {
+        mainFiles =
+          await orLog("Resolving generated interface main files") {
+            try await self.generatedInterfaceMainFiles(for: Array(occurrences.values), in: workspace)
+          } ?? [:]
+      }
+      if Task.isCancelled { return [:] }
+
+      let copiedFileMap = await workspace.buildServerManager.cachedCopiedFileMap
+      return occurrences.compactMapValues { occurrence in
+        orLog("Getting symbol information") {
+          try self.workspaceSymbol(
+            for: occurrence,
+            in: index,
+            copiedFileMap: copiedFileMap,
+            referenceDocumentMainFile: occurrence.location.uri.flatMap { mainFiles[$0] }
+          )
+        }
+      }
+    }
+
+    try Task.checkCancellation()
+
+    // A USR identifies one symbol, so the first workspace that knows it answers for it.
+    return uniqueUSRs.compactMap { usr in
+      symbolsPerWorkspace.lazy.compactMap { $0[usr] }.first
+    }
   }
 
   /// The pieces of a symbol's name that depend on its containers.
