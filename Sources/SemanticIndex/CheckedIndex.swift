@@ -355,6 +355,10 @@ package final actor UncheckedIndex: Sendable {
     guard let index else {
       return nil
     }
+    if usesExplicitOutputPaths {
+      // Answer from the units stored by a previous session until the build server reports output paths.
+      index.setFilterUnitsByOutputPaths(false)
+    }
     self.usesExplicitOutputPaths = usesExplicitOutputPaths
     self._underlyingIndexStoreDB = Mutex(index)
   }
@@ -368,6 +372,7 @@ package final actor UncheckedIndex: Sendable {
 
   /// Update the set of output paths that should be considered visible in the project. For example, if a source file is
   /// removed from all targets in the project but remains on disk, this allows the index to start excluding it.
+  /// Until the first call, every unit in the index is visible.
   package func setUnitOutputPaths(_ paths: Set<String>) {
     guard usesExplicitOutputPaths else {
       return
@@ -381,6 +386,7 @@ package final actor UncheckedIndex: Sendable {
     underlyingIndexStoreDB.addUnitOutFilePaths(Array(addedPaths), waitForProcessing: false)
     underlyingIndexStoreDB.removeUnitOutFilePaths(Array(removedPaths), waitForProcessing: false)
     self.unitOutputPaths = paths
+    underlyingIndexStoreDB.setFilterUnitsByOutputPaths(true)
   }
 
   package nonisolated func checked(for checkLevel: IndexCheckLevel) -> CheckedIndex {
