@@ -1380,6 +1380,94 @@ final class WorkspaceTests: SourceKitLSPTestCase {
     try XCTAssertEqual(XCTUnwrap(options).target, URI(string: "build://lib"))
   }
 
+  func testSourceKitOptionsUseCanonicalTargetPickedByBuildServer() async throws {
+    final class BuildServer: CustomBuildServer {
+      let inProgressRequestsTracker = CustomBuildServerInProgressRequestTracker()
+      private let projectRoot: URL
+      private let targetA = BuildTargetIdentifier(uri: try! URI(string: "build://a"))
+      private let targetB = BuildTargetIdentifier(uri: try! URI(string: "build://b"))
+
+      private var source: SourceItem {
+        sourceItem(for: projectRoot.appending(component: "Test.c"), outputPath: fakeOutputPath(for: "Test.c", in: "T"))
+      }
+
+      init(projectRoot: URL, connectionToSourceKitLSP: any LanguageServerProtocol.Connection) {
+        self.projectRoot = projectRoot
+      }
+
+      func initializeBuildRequest(_ request: InitializeBuildRequest) async throws -> InitializeBuildResponse {
+        return initializationResponse(
+          initializeData: SourceKitInitializeBuildResponseData(
+            buildSettingsProvider: true,
+            sourceKitOptionsProvider: true
+          )
+        )
+      }
+
+      func workspaceBuildTargetsRequest(
+        _ request: WorkspaceBuildTargetsRequest
+      ) async throws -> WorkspaceBuildTargetsResponse {
+        WorkspaceBuildTargetsResponse(targets: [
+          BuildTarget(id: targetA, languageIds: [.c], dependencies: []),
+          BuildTarget(id: targetB, languageIds: [.c], dependencies: []),
+        ])
+      }
+
+      func buildTargetSourcesRequest(_ request: BuildTargetSourcesRequest) async throws -> BuildTargetSourcesResponse {
+        BuildTargetSourcesResponse(items: request.targets.map { SourcesItem(target: $0, sources: [source]) })
+      }
+
+      func textDocumentSourceKitOptionsRequest(
+        _ request: TextDocumentSourceKitOptionsRequest
+      ) async throws -> TextDocumentSourceKitOptionsResponse? {
+        XCTFail("Unexpected sourceKitOptions request to a build server that provides buildSettings")
+        return nil
+      }
+
+      func textDocumentBuildSettingsRequest(
+        _ request: TextDocumentBuildSettingsRequest
+      ) async throws -> TextDocumentBuildSettingsResponse? {
+        XCTAssertNotNil(request.priority)
+        // `targetB` is canonical even though `targetA` sorts first.
+        let target = request.target ?? targetB
+        return TextDocumentBuildSettingsResponse(
+          compilerArguments: [source.uri.pseudoPath, target == targetA ? "-DA" : "-DB"],
+          target: target,
+          toolchain: "com.example.toolchain"
+        )
+      }
+    }
+
+    let project = try await CustomBuildServerTestProject(
+      files: ["Test.c": ""],
+      buildServer: BuildServer.self,
+      options: .testDefault(experimentalFeatures: [.sourceKitOptionsRequest])
+    )
+    let uri = try project.uri(for: "Test.c")
+
+    let canonicalOptions = try await project.testClient.send(
+      SourceKitOptionsRequest(
+        textDocument: TextDocumentIdentifier(uri),
+        prepareTarget: false,
+        allowFallbackSettings: false
+      )
+    )
+    assertContains(canonicalOptions.compilerArguments, "-DB")
+    XCTAssertEqual(canonicalOptions.kind, .normal)
+    XCTAssertEqual(canonicalOptions.target, try URI(string: "build://b"))
+
+    let targetedOptions = try await project.testClient.send(
+      SourceKitOptionsRequest(
+        textDocument: TextDocumentIdentifier(uri),
+        target: try URI(string: "build://a"),
+        prepareTarget: false,
+        allowFallbackSettings: false
+      )
+    )
+    assertContains(targetedOptions.compilerArguments, "-DA")
+    XCTAssertEqual(targetedOptions.target, try URI(string: "build://a"))
+  }
+
   func testBuildServerUsesStandardizedFileUrlsInsteadOfRealpath() async throws {
     try SkipUnless.platformIsDarwin("The realpath vs standardized path difference only exists on macOS")
 
