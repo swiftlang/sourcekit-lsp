@@ -505,4 +505,27 @@ final class WorkspaceSymbolInfoTests: XCTestCase {
     let topLevel = try await containerName(at: "4️⃣")
     XCTAssertNil(topLevel)
   }
+
+  func testSymbolInfoOmitsStaleHeaderLocations() async throws {
+    let project = try await SwiftPMTestProject(
+      files: [
+        "MyLibrary/include/Header.h": "void myFunc(void);",
+        "MyLibrary/A.c": #"#include "Header.h""#,
+        "MyLibrary/B.c": #"#include "Header.h""#,
+      ],
+      enableBackgroundIndexing: true
+    )
+    let headerURI = try project.uri(for: "Header.h")
+
+    // Only one main file is re-indexed for a header change, so `B.c`'s unit keeps the old `Header.h` record.
+    try await "\n\nvoid myFunc(void);".writeWithRetry(to: XCTUnwrap(headerURI.fileURL))
+    project.testClient.send(DidChangeWatchedFilesNotification(changes: [FileEvent(uri: headerURI, type: .changed)]))
+    try await project.testClient.send(SynchronizeRequest(index: true))
+
+    let response = try await project.testClient.send(WorkspaceSymbolInfoRequest(names: ["myFunc"]))
+    XCTAssertEqual(
+      response.results.compactMap(\.symbolInformation?.location),
+      [Location(uri: headerURI, range: Range(Position(line: 2, utf16index: 5)))]
+    )
+  }
 }
