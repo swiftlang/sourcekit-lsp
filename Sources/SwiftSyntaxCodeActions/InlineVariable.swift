@@ -244,6 +244,13 @@ final class ReferenceCollector: SyntaxVisitor {
   }
 
   override func visit(_ node: DeclReferenceExprSyntax) -> SyntaxVisitorContinueKind {
+    // In `p.offset` and `\Point.offset`, `offset` names a member, so it can't refer to the local variable even if
+    // the names match. Lexical lookup only looks at the name and would still resolve it to the variable.
+    if node.keyPathInParent == \MemberAccessExprSyntax.declName
+      || node.keyPathInParent == \KeyPathPropertyComponentSyntax.declName
+    {
+      return .visitChildren
+    }
     guard let nodeIdentifier = Identifier(node.baseName),
       nodeIdentifier == targetIdentifier
     else {
