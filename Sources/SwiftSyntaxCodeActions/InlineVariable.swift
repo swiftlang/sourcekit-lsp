@@ -131,18 +131,12 @@ struct InlineVariable: SyntaxRefactoringCodeActionProvider {
     initializer: ExprSyntax,
     usageNode: DeclReferenceExprSyntax
   ) -> String {
+    // The trivia around the initializer belongs to the declaration being removed, e.g. the newline after `=` in
+    // `let x =\n  value` or a trailing `// comment`. Carrying it to the usage site can break the code there.
+    let initializer = initializer.trimmed
     if needsParentheses(initializer: initializer, usageNode: usageNode) {
       let parenthesized = TupleExprSyntax(
-        leftParen: .leftParenToken(leadingTrivia: initializer.leadingTrivia),
-        elements: [
-          LabeledExprSyntax(
-            expression:
-              initializer
-              .with(\.leadingTrivia, [])
-              .with(\.trailingTrivia, [])
-          )
-        ],
-        rightParen: .rightParenToken(trailingTrivia: initializer.trailingTrivia)
+        elements: [LabeledExprSyntax(expression: initializer)]
       )
       return parenthesized.description
     }
