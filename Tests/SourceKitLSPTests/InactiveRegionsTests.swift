@@ -105,6 +105,42 @@ final class InactiveRegionsTests: SourceKitLSPTestCase {
     XCTAssertEqual(regions, [positions["1️⃣"]..<positions["2️⃣"]])
   }
 
+  func testNestedVersionCheckInsideInactiveClauseIsCoveredByOuterRegion() async throws {
+    // Version checks inside an inactive clause are reported as unparsed, not inactive.
+    let (regions, positions) = try await inactiveRegions(
+      """
+      #if BAR
+      1️⃣#if compiler(>=5)
+      func foo() {}
+      #else
+      func other() {}
+      #endif2️⃣
+      #endif
+      """,
+      compileFlags: "-DFOO"
+    )
+    XCTAssertEqual(regions, [positions["1️⃣"]..<positions["2️⃣"]])
+  }
+
+  func testInactiveRegionsForVersionChecks() async throws {
+    let (regions, positions) = try await inactiveRegions(
+      """
+      #if compiler(>=99)
+      1️⃣func future() {}2️⃣
+      #else
+      func current() {}
+      #endif
+      #if swift(>=5)
+      func modern() {}
+      #else
+      3️⃣func legacy() {}4️⃣
+      #endif
+      """,
+      compileFlags: "-DFOO"
+    )
+    XCTAssertEqual(regions, [positions["1️⃣"]..<positions["2️⃣"], positions["3️⃣"]..<positions["4️⃣"]])
+  }
+
   func testInactiveClausesWithoutBodyLinesHaveNoRegion() async throws {
     let (regions, _) = try await inactiveRegions(
       """
