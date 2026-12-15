@@ -59,6 +59,7 @@ extension SwiftLanguageService {
     }
 
     let syntaxTree = await syntaxTreeManager.syntaxTree(for: snapshot)
+    let inactiveClauseOffsetSet = Set(inactiveClauseOffsets)
     let regions = inactiveClauseOffsets.compactMap { offset -> Range<Position>? in
       guard let token = syntaxTree.token(at: AbsolutePosition(utf8Offset: offset)),
         let clause = token.parent?.as(IfConfigClauseSyntax.self),
@@ -67,9 +68,28 @@ extension SwiftLanguageService {
         logger.error("No #if clause at offset \(offset) reported by sourcekitd")
         return nil
       }
+      // sourcekitd also reports clauses with a `compiler(...)` or `swift(...)` condition inside an inactive clause, whose
+      // region already covers them.
+      if Self.hasEnclosingClause(of: clause, amongOffsets: inactiveClauseOffsetSet) {
+        return nil
+      }
       return inactiveBodyRange(of: clause, in: snapshot)
     }
     return InactiveRegionsResponse(regions: regions)
+  }
+
+  /// Whether a `#if` clause enclosing `clause` starts at one of `offsets`.
+  private static func hasEnclosingClause(of clause: IfConfigClauseSyntax, amongOffsets offsets: Set<Int>) -> Bool {
+    var ancestor = clause.parent
+    while let node = ancestor {
+      if let enclosingClause = node.as(IfConfigClauseSyntax.self),
+        offsets.contains(enclosingClause.poundKeyword.positionAfterSkippingLeadingTrivia.utf8Offset)
+      {
+        return true
+      }
+      ancestor = node.parent
+    }
+    return false
   }
 
   /// The lines between the clause's directive line and the next directive line of the same `#if`, from the start of
