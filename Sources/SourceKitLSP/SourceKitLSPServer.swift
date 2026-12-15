@@ -746,6 +746,8 @@ extension SourceKitLSPServer: QueueBasedMessageHandler {
       await self.handleRequest(for: request, requestHandler: self.hover)
     case let request as RequestAndReply<ImplementationRequest>:
       await self.handleRequest(for: request, requestHandler: self.implementation)
+    case let request as RequestAndReply<InactiveRegionsRequest>:
+      await self.handleRequest(for: request, requestHandler: self.inactiveRegions)
     case let request as RequestAndReply<IndexedRenameRequest>:
       await self.handleRequest(for: request, requestHandler: self.indexedRename)
     case let request as RequestAndReply<InitializeRequest>:
@@ -1082,6 +1084,7 @@ extension SourceKitLSPServer {
     addCapabilities(WorkspaceTestsRefreshRequest.method, ["version": 1])
     addCapabilities(DocumentTestsRequest.method, ["version": 2])
     addCapabilities(DoccDocumentationRequest.method, ["version": 1])
+    addCapabilities(InactiveRegionsRequest.method, ["version": 1])
     addCapabilities(TriggerReindexRequest.method, ["version": 1])
     addCapabilities(GetReferenceDocumentRequest.method, ["version": 1])
     addCapabilities(DidChangeActiveDocumentNotification.method, ["version": 1])
@@ -1910,6 +1913,14 @@ extension SourceKitLSPServer {
     languageService: any LanguageService
   ) async throws -> DocumentDiagnosticReport {
     return try await languageService.documentDiagnostic(req)
+  }
+
+  func inactiveRegions(
+    _ req: InactiveRegionsRequest,
+    workspace: Workspace,
+    languageService: any LanguageService
+  ) async throws -> InactiveRegionsResponse {
+    return try await languageService.inactiveRegions(req)
   }
 
   func declaration(
