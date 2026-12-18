@@ -92,6 +92,9 @@ package protocol CustomBuildServer: MessageHandler {
   func textDocumentSourceKitOptionsRequest(
     _ request: TextDocumentSourceKitOptionsRequest
   ) async throws -> TextDocumentSourceKitOptionsResponse?
+  func textDocumentBuildSettingsRequest(
+    _ request: TextDocumentBuildSettingsRequest
+  ) async throws -> TextDocumentBuildSettingsResponse?
   func prepareTarget(_ request: BuildTargetPrepareRequest) async throws -> BuildTargetPrepareResponse
   func waitForBuildSystemUpdates(request: WorkspaceWaitForBuildSystemUpdatesRequest) async -> VoidResponse
   nonisolated func onWatchedFilesDidChange(_ notification: OnWatchedFilesDidChangeNotification) throws
@@ -147,6 +150,8 @@ extension CustomBuildServer {
       handle(request, using: self.initializeBuildRequest)
     case let request as TextDocumentSourceKitOptionsRequest:
       handle(request, using: self.textDocumentSourceKitOptionsRequest)
+    case let request as TextDocumentBuildSettingsRequest:
+      handle(request, using: self.textDocumentBuildSettingsRequest)
     case let request as WorkspaceBuildTargetsRequest:
       handle(request, using: self.workspaceBuildTargetsRequest)
     case let request as WorkspaceWaitForBuildSystemUpdatesRequest:
@@ -241,6 +246,12 @@ package extension CustomBuildServer {
         dependencies: []
       )
     ])
+  }
+
+  func textDocumentBuildSettingsRequest(
+    _ request: TextDocumentBuildSettingsRequest
+  ) async throws -> TextDocumentBuildSettingsResponse? {
+    throw ResponseError.methodNotFound(TextDocumentBuildSettingsRequest.method)
   }
 
   func prepareTarget(_ request: BuildTargetPrepareRequest) async throws -> BuildTargetPrepareResponse {
