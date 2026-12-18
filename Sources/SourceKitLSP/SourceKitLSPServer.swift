@@ -746,6 +746,8 @@ extension SourceKitLSPServer: QueueBasedMessageHandler {
       await self.handleRequest(for: request, requestHandler: self.hover)
     case let request as RequestAndReply<ImplementationRequest>:
       await self.handleRequest(for: request, requestHandler: self.implementation)
+    case let request as RequestAndReply<InactiveRegionsRequest>:
+      await self.handleRequest(for: request, requestHandler: self.inactiveRegions)
     case let request as RequestAndReply<IndexedRenameRequest>:
       await self.handleRequest(for: request, requestHandler: self.indexedRename)
     case let request as RequestAndReply<InitializeRequest>:
@@ -794,6 +796,8 @@ extension SourceKitLSPServer: QueueBasedMessageHandler {
       await request.reply { try await workspaceSymbolInfo(request.params) }
     case let request as RequestAndReply<WorkspaceSymbolResolveRequest>:
       await request.reply { try await workspaceSymbolResolve(request.params) }
+    case let request as RequestAndReply<WorkspaceSymbolsForUSRsRequest>:
+      await request.reply { try await symbols(forUSRs: request.params.usrs) }
     case let request as RequestAndReply<WorkspaceSymbolsRequest>:
       await request.reply { try await workspaceSymbols(request.params) }
     case let request as RequestAndReply<WorkspaceTestsRequest>:
@@ -1082,12 +1086,14 @@ extension SourceKitLSPServer {
     addCapabilities(WorkspaceTestsRefreshRequest.method, ["version": 1])
     addCapabilities(DocumentTestsRequest.method, ["version": 2])
     addCapabilities(DoccDocumentationRequest.method, ["version": 1])
+    addCapabilities(InactiveRegionsRequest.method, ["version": 1])
     addCapabilities(TriggerReindexRequest.method, ["version": 1])
     addCapabilities(GetReferenceDocumentRequest.method, ["version": 1])
     addCapabilities(DidChangeActiveDocumentNotification.method, ["version": 1])
     addCapabilities(SynchronizeRequest.method, ["version": 1])
     addCapabilities(WorkspaceSymbolNamesRequest.method, ["version": 2])
     addCapabilities(WorkspaceSymbolInfoRequest.method, ["version": 2])
+    addCapabilities(WorkspaceSymbolsForUSRsRequest.method, ["version": 1])
     addCapabilities(WorkspaceReferencesRequest.method, ["version": 1])
     addCapabilities(WorkspaceMembersRequest.method, ["version": 1])
     if let toolchain = await toolchainRegistry.preferredToolchain(containing: [\.swiftc]), toolchain.swiftPlay != nil {
@@ -1672,12 +1678,33 @@ extension SourceKitLSPServer {
   }
 
   /// Forwards a SymbolInfoRequest to the appropriate toolchain service for this document.
+  ///
+  /// Symbols the language service returns without a `containerName` get the one `workspace/symbolInfo` reports for
+  /// the same symbol, looked up in the index by USR.
   func symbolInfo(
     _ req: SymbolInfoRequest,
     workspace: Workspace,
     languageService: any LanguageService
   ) async throws -> [SymbolDetails] {
-    return try await languageService.symbolInfo(req)
+    let details = try await languageService.symbolInfo(req)
+    guard details.contains(where: { $0.containerName == nil && $0.usr != nil }),
+      let index = await workspace.index(checkedFor: .deletedFiles)
+    else {
+      return details
+    }
+    return details.map { symbol in
+      guard symbol.containerName == nil, let usr = symbol.usr else {
+        return symbol
+      }
+      var symbol = symbol
+      symbol.containerName = orLog("Getting container name of \(usr)") {
+        guard let occurrence = try index.primaryDefinitionOrDeclarationOccurrence(ofUSR: usr) else {
+          return nil
+        }
+        return try QualifiedSymbolName(of: occurrence, in: index).containerName
+      }
+      return symbol
+    }
   }
 
   func documentSymbolHighlight(
@@ -1889,6 +1916,14 @@ extension SourceKitLSPServer {
     languageService: any LanguageService
   ) async throws -> DocumentDiagnosticReport {
     return try await languageService.documentDiagnostic(req)
+  }
+
+  func inactiveRegions(
+    _ req: InactiveRegionsRequest,
+    workspace: Workspace,
+    languageService: any LanguageService
+  ) async throws -> InactiveRegionsResponse {
+    return try await languageService.inactiveRegions(req)
   }
 
   func declaration(

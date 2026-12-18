@@ -265,6 +265,7 @@ package protocol LanguageService: AnyObject, Sendable {
   func inlayHintResolve(_ req: InlayHintResolveRequest) async throws -> InlayHint
   func codeLens(_ req: CodeLensRequest) async throws -> [CodeLens]
   func documentDiagnostic(_ req: DocumentDiagnosticsRequest) async throws -> DocumentDiagnosticReport
+  func inactiveRegions(_ req: InactiveRegionsRequest) async throws -> InactiveRegionsResponse
   func documentFormatting(_ req: DocumentFormattingRequest) async throws -> [TextEdit]?
   func documentRangeFormatting(_ req: DocumentRangeFormattingRequest) async throws -> [TextEdit]?
   func documentOnTypeFormatting(_ req: DocumentOnTypeFormattingRequest) async throws -> [TextEdit]?
@@ -523,6 +524,10 @@ package extension LanguageService {
 
   func documentDiagnostic(_ req: DocumentDiagnosticsRequest) async throws -> DocumentDiagnosticReport {
     throw ResponseError.requestNotImplemented(DocumentDiagnosticsRequest.self)
+  }
+
+  func inactiveRegions(_ req: InactiveRegionsRequest) async throws -> InactiveRegionsResponse {
+    throw ResponseError.requestNotImplemented(InactiveRegionsRequest.self)
   }
 
   func documentFormatting(_ req: DocumentFormattingRequest) async throws -> [TextEdit]? {

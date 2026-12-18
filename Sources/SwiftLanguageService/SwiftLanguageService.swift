@@ -164,7 +164,7 @@ package actor SwiftLanguageService: LanguageService, Sendable {
   let syntaxTreeManager: SyntaxTreeManager
 
   /// The `semanticIndexManager` of the workspace this language service was created for.
-  private let semanticIndexManagerTask: Task<SemanticIndexManager?, Never>
+  let semanticIndexManagerTask: Task<SemanticIndexManager?, Never>
 
   nonisolated var keys: sourcekitd_api_keys { return sourcekitd.keys }
   nonisolated var requests: sourcekitd_api_requests { return sourcekitd.requests }

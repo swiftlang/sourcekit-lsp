@@ -98,26 +98,36 @@ package final class CheckedIndex {
     self.checker = IndexOutOfDateChecker(checkLevel: checkLevel)
   }
 
+  /// The USR under which the index records the symbol identified by `usr`.
+  ///
+  /// sourcekitd's cursor info identifies a member of a synthesized extension, e.g. `sorted()` in `[3, 1].sorted()`, as
+  /// `<USR>::SYNTHESIZED::<receiver USR>`, while the index records it as `<USR>`.
+  package static func indexedUSR(_ usr: String) -> String {
+    guard let separator = usr.range(of: "::SYNTHESIZED::") else {
+      return usr
+    }
+    return String(usr[..<separator.lowerBound])
+  }
+
   @discardableResult
   package func forEachSymbolOccurrence(
     byUSR usr: String,
     roles: SymbolRole,
     _ body: (SymbolOccurrence) -> Bool
   ) throws -> Bool {
-    try index.forEachSymbolOccurrence(byUSR: usr, roles: roles) { occurrence in
-      guard self.checker.isUpToDate(occurrence.location) else {
-        return true  // continue
-      }
-      return body(occurrence)
-    }
+    let index = try self.index
+    return forEachPreferringUpToDate(
+      { index.forEachSymbolOccurrence(byUSR: Self.indexedUSR(usr), roles: roles, $0) },
+      body
+    )
   }
 
   package func occurrences(ofUSR usr: String, roles: SymbolRole) throws -> [SymbolOccurrence] {
-    return try index.occurrences(ofUSR: usr, roles: roles).filter { checker.isUpToDate($0.location) }
+    return preferringUpToDate(try index.occurrences(ofUSR: Self.indexedUSR(usr), roles: roles))
   }
 
   package func occurrences(relatedToUSR usr: String, roles: SymbolRole) throws -> [SymbolOccurrence] {
-    return try index.occurrences(relatedToUSR: usr, roles: roles).filter { checker.isUpToDate($0.location) }
+    return preferringUpToDate(try index.occurrences(relatedToUSR: Self.indexedUSR(usr), roles: roles))
   }
 
   @discardableResult package func forEachCanonicalSymbolOccurrence(
@@ -128,30 +138,28 @@ package final class CheckedIndex {
     ignoreCase: Bool,
     body: (SymbolOccurrence) -> Bool
   ) throws -> Bool {
-    try index.forEachCanonicalSymbolOccurrence(
-      containing: pattern,
-      anchorStart: anchorStart,
-      anchorEnd: anchorEnd,
-      subsequence: subsequence,
-      ignoreCase: ignoreCase
-    ) { occurrence in
-      guard self.checker.isUpToDate(occurrence.location) else {
-        return true  // continue
-      }
-      return body(occurrence)
-    }
+    let index = try self.index
+    return forEachPreferringUpToDate(
+      {
+        index.forEachCanonicalSymbolOccurrence(
+          containing: pattern,
+          anchorStart: anchorStart,
+          anchorEnd: anchorEnd,
+          subsequence: subsequence,
+          ignoreCase: ignoreCase,
+          body: $0
+        )
+      },
+      body
+    )
   }
 
   @discardableResult package func forEachCanonicalSymbolOccurrence(
     byName name: String,
     body: (SymbolOccurrence) -> Bool
   ) throws -> Bool {
-    try index.forEachCanonicalSymbolOccurrence(byName: name) { occurrence in
-      guard self.checker.isUpToDate(occurrence.location) else {
-        return true  // continue
-      }
-      return body(occurrence)
-    }
+    let index = try self.index
+    return forEachPreferringUpToDate({ index.forEachCanonicalSymbolOccurrence(byName: name, body: $0) }, body)
   }
 
   package func symbols(inFilePath path: String) throws -> [Symbol] {
@@ -163,12 +171,12 @@ package final class CheckedIndex {
 
   /// Returns all unit test symbol in unit files that reference one of the main files in `mainFilePaths`.
   package func unitTests(referencedByMainFiles mainFilePaths: [String]) throws -> [SymbolOccurrence] {
-    return try index.unitTests(referencedByMainFiles: mainFilePaths).filter { checker.isUpToDate($0.location) }
+    return preferringUpToDate(try index.unitTests(referencedByMainFiles: mainFilePaths))
   }
 
   /// Returns all unit test symbols in the index.
   package func unitTests() throws -> [SymbolOccurrence] {
-    return try index.unitTests().filter { checker.isUpToDate($0.location) }
+    return preferringUpToDate(try index.unitTests())
   }
 
   /// Return `true` if a unit file has been indexed for the given file path after its last modification date.
@@ -219,6 +227,68 @@ package final class CheckedIndex {
     case nil, .fileDoesNotExist: return nil
     case .date(let date): return date
     }
+  }
+
+  /// Passes the occurrences that `forEach` produces to `body`, dropping ones that are out of date for `checkLevel`.
+  ///
+  /// Occurrences indexed after their file's last modification are passed right away. The others are passed at the end,
+  /// unless the same symbol has an up-to-date occurrence in the same file. A header indexed through several main files
+  /// can have records for different versions of its contents.
+  @discardableResult
+  private func forEachPreferringUpToDate(
+    _ forEach: (_ receiver: (SymbolOccurrence) -> Bool) throws -> Bool,
+    _ body: (SymbolOccurrence) -> Bool
+  ) rethrows -> Bool {
+    struct SymbolInFile: Hashable {
+      let usr: String
+      let path: String
+    }
+    var symbolsWithUpToDateOccurrence: Set<SymbolInFile> = []
+    var outdatedOccurrences: [(key: SymbolInFile, occurrence: SymbolOccurrence)] = []
+    return try withoutActuallyEscaping(body) { body in
+      var bodyStopped = false
+      let finished = try forEach { occurrence in
+        guard checker.isUpToDate(occurrence.location) else {
+          return true
+        }
+        let key = SymbolInFile(usr: occurrence.symbol.usr, path: occurrence.location.path)
+        guard checker.isIndexedAfterLastModification(occurrence.location) else {
+          if !symbolsWithUpToDateOccurrence.contains(key) {
+            outdatedOccurrences.append((key, occurrence))
+          }
+          return true
+        }
+        symbolsWithUpToDateOccurrence.insert(key)
+        if !body(occurrence) {
+          bodyStopped = true
+          return false
+        }
+        return true
+      }
+      guard finished, !bodyStopped else {
+        return false
+      }
+      // With no up-to-date occurrence, every record predates the file's contents and timestamps don't order content
+      // versions, so all are kept: positions are often still close, and `#if` variants from other units stay visible.
+      for (key, occurrence) in outdatedOccurrences where !symbolsWithUpToDateOccurrence.contains(key) {
+        if !body(occurrence) {
+          return false
+        }
+      }
+      return true
+    }
+  }
+
+  private func preferringUpToDate(_ occurrences: [SymbolOccurrence]) -> [SymbolOccurrence] {
+    var result: [SymbolOccurrence] = []
+    forEachPreferringUpToDate(
+      { occurrences.allSatisfy($0) },
+      { occurrence in
+        result.append(occurrence)
+        return true
+      }
+    )
+    return result
   }
 
   /// If there are any definition occurrences of the given USR, return these.
@@ -303,7 +373,7 @@ package final class CheckedIndex {
     // of these files. But we expect all all of these declarations to have the same parent container names and we don't
     // care about locations here.
     var containerDefinition: SymbolOccurrence?
-    try forEachSymbolOccurrence(byUSR: containerSymbol.usr, roles: [.definition, .declaration]) { occurrence in
+    try index.forEachSymbolOccurrence(byUSR: containerSymbol.usr, roles: [.definition, .declaration]) { occurrence in
       containerDefinition = occurrence
       return false  // stop iteration
     }
@@ -355,6 +425,10 @@ package final actor UncheckedIndex: Sendable {
     guard let index else {
       return nil
     }
+    if usesExplicitOutputPaths {
+      // Answer from the units stored by a previous session until the build server reports output paths.
+      index.setFilterUnitsByOutputPaths(false)
+    }
     self.usesExplicitOutputPaths = usesExplicitOutputPaths
     self._underlyingIndexStoreDB = Mutex(index)
   }
@@ -368,6 +442,7 @@ package final actor UncheckedIndex: Sendable {
 
   /// Update the set of output paths that should be considered visible in the project. For example, if a source file is
   /// removed from all targets in the project but remains on disk, this allows the index to start excluding it.
+  /// Until the first call, every unit in the index is visible.
   package func setUnitOutputPaths(_ paths: Set<String>) {
     guard usesExplicitOutputPaths else {
       return
@@ -381,6 +456,7 @@ package final actor UncheckedIndex: Sendable {
     underlyingIndexStoreDB.addUnitOutFilePaths(Array(addedPaths), waitForProcessing: false)
     underlyingIndexStoreDB.removeUnitOutFilePaths(Array(removedPaths), waitForProcessing: false)
     self.unitOutputPaths = paths
+    underlyingIndexStoreDB.setFilterUnitsByOutputPaths(true)
   }
 
   package nonisolated func checked(for checkLevel: IndexCheckLevel) -> CheckedIndex {
@@ -472,6 +548,14 @@ private struct IndexOutOfDateChecker {
     case .deletedFiles:
       return fileExists(atPath: path)
     }
+  }
+
+  /// Returns `true` if the file of the given symbol location has not been modified after the location was indexed.
+  mutating func isIndexedAfterLastModification(_ symbolLocation: SymbolLocation) -> Bool {
+    guard case .date(let modificationDate) = try? modificationDate(atPath: symbolLocation.path) else {
+      return false
+    }
+    return modificationDate <= symbolLocation.timestamp
   }
 
   /// Checks if we have a unit that's up to date for the given source file, assuming that the unit in question has been

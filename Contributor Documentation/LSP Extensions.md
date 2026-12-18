@@ -265,6 +265,37 @@ export interface DoccDocumentationResponse {
 }
 ```
 
+## `sourcekit/textDocument/inactiveRegions`
+
+Request that returns the regions of a document that are excluded from compilation by conditional compilation
+directives, such as the bodies of inactive `#if` clauses. Editors typically render these regions dimmed.
+
+The conditions are evaluated against the document's build settings. While SourceKit-LSP only has fallback build
+settings for the document, the result is empty. Clients should send the request again when they receive a
+`workspace/diagnostic/refresh` request, which SourceKit-LSP sends when the build settings of a document change.
+
+SourceKit-LSP will advertise `sourcekit/textDocument/inactiveRegions` in its experimental server capabilities if it
+supports it.
+
+- params: `InactiveRegionsParams`
+- result: `InactiveRegionsResponse`
+
+```ts
+export interface InactiveRegionsParams {
+  /**
+   * The document to compute inactive regions for.
+   */
+  textDocument: TextDocumentIdentifier;
+}
+
+export interface InactiveRegionsResponse {
+  /**
+   * The inactive regions in the document, in source order.
+   */
+  regions: Range[];
+}
+```
+
 ## `textDocument/symbolInfo`
 
 Request for semantic information about the symbol at a given location.
@@ -601,6 +632,27 @@ export interface WorkspaceSymbolNamesResult {
    * names of a container's members if `containerName` was set.
    */
   names: string[];
+}
+```
+
+## `sourcekit/workspace/symbolsForUSRs`
+
+Request that looks up symbols by USR in the index of every workspace.
+
+The response contains one `WorkspaceSymbol` for each USR, located at its primary definition or declaration, in the order of the requested USRs and without duplicates. USRs that the index doesn't know are omitted. Every symbol's `data` is a `SourceKitWorkspaceSymbolData` (see `sourcekit/workspace/symbolInfo`) carrying its USR, which tells the client which requested USR it answers, since unknown USRs are omitted, and lets `workspaceSymbol/resolve` locate symbols declared in a module interface. Source symbols have a `Location`. Symbols declared in a module interface are located like those from `sourcekit/workspace/symbolInfo`: at a `sourcekit-lsp://generated-swift-interface` reference document without a range if the client supports `workspace.symbol.resolveSupport` and `sourcekit/workspace/getReferenceDocument`, otherwise at the `.swiftinterface`/`.swiftmodule` file.
+
+SourceKit-LSP will advertise `sourcekit/workspace/symbolsForUSRs` in its experimental server capabilities if it supports it.
+
+> [!IMPORTANT]
+> This request is experimental and may be modified or removed in future versions of SourceKit-LSP without notice. Do not rely on it.
+
+- params: `WorkspaceSymbolsForUSRsParams`
+- result: `WorkspaceSymbol[]`
+
+```ts
+export interface WorkspaceSymbolsForUSRsParams {
+  /** The USRs of the symbols to look up. */
+  usrs: string[];
 }
 ```
 

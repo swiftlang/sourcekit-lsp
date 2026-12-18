@@ -472,4 +472,60 @@ final class WorkspaceSymbolInfoTests: XCTestCase {
     let response = try await project.testClient.send(WorkspaceSymbolInfoRequest(names: ["member()"]))
     XCTAssertEqual(response.results.count, 1)
   }
+
+  func testSymbolInfoReportsContainerNameFromIndex() async throws {
+    let project = try await IndexedSingleSwiftFileTestProject(
+      """
+      struct Outer {
+        struct Inner {
+          func 1️⃣method() {}
+          var 2️⃣property: Int { 0 }
+        }
+      }
+      func use(_ value: Outer.Inner) {
+        value.3️⃣method()
+      }
+      func 4️⃣global() {}
+      """
+    )
+
+    func containerName(at marker: String) async throws -> String? {
+      let details = try await project.testClient.send(
+        SymbolInfoRequest(textDocument: TextDocumentIdentifier(project.fileURI), position: project.positions[marker])
+      )
+      return try XCTUnwrap(details.first).containerName
+    }
+
+    let declaration = try await containerName(at: "1️⃣")
+    XCTAssertEqual(declaration, "Outer.Inner")
+    let reference = try await containerName(at: "3️⃣")
+    XCTAssertEqual(reference, "Outer.Inner")
+    let property = try await containerName(at: "2️⃣")
+    XCTAssertEqual(property, "Outer.Inner")
+    let topLevel = try await containerName(at: "4️⃣")
+    XCTAssertNil(topLevel)
+  }
+
+  func testSymbolInfoOmitsStaleHeaderLocations() async throws {
+    let project = try await SwiftPMTestProject(
+      files: [
+        "MyLibrary/include/Header.h": "void myFunc(void);",
+        "MyLibrary/A.c": #"#include "Header.h""#,
+        "MyLibrary/B.c": #"#include "Header.h""#,
+      ],
+      enableBackgroundIndexing: true
+    )
+    let headerURI = try project.uri(for: "Header.h")
+
+    // Only one main file is re-indexed for a header change, so `B.c`'s unit keeps the old `Header.h` record.
+    try await "\n\nvoid myFunc(void);".writeWithRetry(to: XCTUnwrap(headerURI.fileURL))
+    project.testClient.send(DidChangeWatchedFilesNotification(changes: [FileEvent(uri: headerURI, type: .changed)]))
+    try await project.testClient.send(SynchronizeRequest(index: true))
+
+    let response = try await project.testClient.send(WorkspaceSymbolInfoRequest(names: ["myFunc"]))
+    XCTAssertEqual(
+      response.results.compactMap(\.symbolInformation?.location),
+      [Location(uri: headerURI, range: Range(Position(line: 2, utf16index: 5)))]
+    )
+  }
 }
