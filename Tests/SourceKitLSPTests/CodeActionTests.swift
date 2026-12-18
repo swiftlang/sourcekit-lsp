@@ -4366,6 +4366,65 @@ final class CodeActionTests: SourceKitLSPTestCase {
     )
   }
 
+  func testInlineVariableInitializerOnNextLine() async throws {
+    try await assertCodeActions(
+      """
+      func makeRange(start: Int, values: [Int]) -> Range<Int> {1️⃣
+        let 2️⃣end =
+          values.count3️⃣
+        return start..<4️⃣end5️⃣
+      }
+      """,
+      markers: ["2️⃣"],
+      exhaustive: false
+    ) { uri, positions in
+      [
+        CodeAction(
+          title: "Inline variable",
+          kind: .refactorInline,
+          diagnostics: nil,
+          edit: WorkspaceEdit(
+            changes: [
+              uri: [
+                TextEdit(range: positions["4️⃣"]..<positions["5️⃣"], newText: "values.count"),
+                TextEdit(range: positions["1️⃣"]..<positions["3️⃣"], newText: ""),
+              ]
+            ]
+          )
+        )
+      ]
+    }
+  }
+
+  func testInlineVariableInitializerWithTrailingComment() async throws {
+    try await assertCodeActions(
+      """
+      func doSomething() {1️⃣
+        let 2️⃣x = 42 // the answer3️⃣
+        print(4️⃣x5️⃣)
+      }
+      """,
+      markers: ["2️⃣"],
+      exhaustive: false
+    ) { uri, positions in
+      [
+        CodeAction(
+          title: "Inline variable",
+          kind: .refactorInline,
+          diagnostics: nil,
+          edit: WorkspaceEdit(
+            changes: [
+              uri: [
+                TextEdit(range: positions["4️⃣"]..<positions["5️⃣"], newText: "42"),
+                TextEdit(range: positions["1️⃣"]..<positions["3️⃣"], newText: ""),
+              ]
+            ]
+          )
+        )
+      ]
+    }
+  }
+
   func testInlineVariableSupportsBacktickedIdentifiers() async throws {
     try await assertCodeActions(
       """
