@@ -216,7 +216,7 @@ actor InlayHintManager {
           // type can make type hints for all other variables that use the edited variable stale). Caching and returning
           // inlay hints for only a subrange of the document would add a lot of complexity, because we would need to track
           // which hints are valid for which ranges and versions.
-          let updatedHints = try await computeTypeInlayHints(swiftLanguageService: service, for: snapshot, range: nil)
+          let updatedHints = try await service.computeInlayHints(snapshot: snapshot, range: nil)
 
           try Task.checkCancellation()
 
