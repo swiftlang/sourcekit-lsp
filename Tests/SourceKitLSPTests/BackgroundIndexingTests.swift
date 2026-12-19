@@ -1496,10 +1496,6 @@ final class BackgroundIndexingTests: SourceKitLSPTestCase {
 
   func testCancelIndexing() async throws {
     try SkipUnless.longTestsEnabled()
-    try XCTSkipIf(
-      Platform.current == .windows,
-      "The indexing process never exits after it is terminated on Windows: rdar://195550758"
-    )
 
     var options = try await SourceKitLSPOptions.testDefault()
     options.backgroundPreparationMode = .enabled

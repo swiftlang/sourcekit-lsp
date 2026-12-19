@@ -674,16 +674,16 @@ package struct UpdateIndexStoreTaskDescription: IndexTaskDescription {
     let result: ProcessResult
     do {
       let workingDirectory = try invocation.workingDirectoryPath
-      result = try await Process.runUsingResponseFileIfTooManyArguments(
-        arguments: processArguments,
-        workingDirectory: workingDirectory,
-        outputRedirection: .stream(
-          stdout: { @Sendable bytes in stdoutHandler.handleDataFromPipe(Data(bytes)) },
-          stderr: { @Sendable bytes in stderrHandler.handleDataFromPipe(Data(bytes)) }
-        ),
-        onCancellation: .compilerInvocation,
-        timeout: timeout
-      )
+      result = try await withTimeout(timeout) {
+        try await Process.runUsingResponseFileIfTooManyArguments(
+          arguments: processArguments,
+          workingDirectory: workingDirectory,
+          outputRedirection: .stream(
+            stdout: { @Sendable bytes in stdoutHandler.handleDataFromPipe(Data(bytes)) },
+            stderr: { @Sendable bytes in stderrHandler.handleDataFromPipe(Data(bytes)) }
+          )
+        )
+      }
     } catch {
       logMessageToIndexLog(
         "Finished with error in \(start.duration(to: .now)): \(error)",
@@ -816,17 +816,13 @@ fileprivate extension Process {
   static func runUsingResponseFileIfTooManyArguments(
     arguments: [String],
     workingDirectory: AbsolutePath?,
-    outputRedirection: OutputRedirection = .collect(redirectStderr: false),
-    onCancellation: ProcessCancellationBehavior,
-    timeout: Duration
+    outputRedirection: OutputRedirection = .collect(redirectStderr: false)
   ) async throws -> ProcessResult {
     do {
       return try await Process.run(
         arguments: arguments,
         workingDirectory: workingDirectory,
-        outputRedirection: outputRedirection,
-        onCancellation: onCancellation,
-        timeout: timeout
+        outputRedirection: outputRedirection
       )
     } catch {
       let argumentListTooLong: Bool
@@ -871,9 +867,7 @@ fileprivate extension Process {
       return try await Process.run(
         arguments: arguments.prefix(1) + ["@\(responseFile.filePath)"],
         workingDirectory: workingDirectory,
-        outputRedirection: outputRedirection,
-        onCancellation: onCancellation,
-        timeout: timeout
+        outputRedirection: outputRedirection
       )
     }
   }
