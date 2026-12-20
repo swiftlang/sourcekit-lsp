@@ -237,6 +237,38 @@ struct SwiftPMBuildServerTests {
     }
   }
 
+  @Test
+  func testForceResolvedVersions() async throws {
+    let testCases: [(backgroundIndexing: Bool, forceResolvedVersions: Bool?, expectFlag: Bool)] = [
+      (true, true, true),
+      (true, false, false),
+      (true, nil, false),
+      (false, true, true),
+      (false, false, false),
+      (false, nil, true),
+    ]
+
+    try await withTestScratchDir { tempDir in
+      for testCase in testCases {
+        if !testCase.backgroundIndexing {
+          guard let testingToolchainSwiftVersion, testingToolchainSwiftVersion >= SwiftVersion(6, 4) else {
+            continue
+          }
+        }
+        let config = try await BuildServerConfig.forSwiftPMBuildServer(
+          projectRoot: tempDir,
+          options: SourceKitLSPOptions(
+            swiftPM: .init(forceResolvedVersions: testCase.forceResolvedVersions),
+            backgroundIndexing: testCase.backgroundIndexing
+          ),
+          toolchainRegistry: .forTesting
+        )
+
+        #expect(config.argv.contains("--force-resolved-versions") == testCase.expectFlag)
+      }
+    }
+  }
+
   @Test(arguments: buildServerOptionsToTest())
   func testBasicSwiftArgs(options: SourceKitLSPOptions) async throws {
     try await withTestScratchDir { tempDir in
