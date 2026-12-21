@@ -960,4 +960,60 @@ final class SwiftPMIntegrationTests: SourceKitLSPTestCase {
       ["Cannot convert value of type 'Int' to specified type 'String'"]
     )
   }
+
+  func testNativePackagePluginReferences() async throws {
+    try await SkipUnless.sourcekitdSupportsPlugin()
+
+    let project = try await SwiftPMTestProject(
+      files: [
+        "Test.swift": "",
+        "Plugins/PrintMessage/Plugin.swift": """
+        import PackagePlugin
+
+        func 1️⃣callMe() {}
+
+        @main
+        struct PrintMessagePlugin: CommandPlugin {
+          func performCommand(context: PluginContext, arguments: [String]) throws {}
+        }
+        """,
+        "Plugins/PrintMessage/Other.swift": """
+        func test() {
+          2️⃣callMe()
+        }
+        """,
+      ],
+      manifest: """
+        let package = Package(
+          name: "PrintMessage",
+          platforms: [.macOS(.v14)],
+          products: [.plugin(name: "PrintMessage", targets: ["PrintMessage"])],
+          targets: [
+            .target(name: "MyLibrary"),
+            .plugin(
+              name: "PrintMessage",
+              capability: .command(intent: .custom(verb: "print-message", description: "Prints message"))
+            ),
+          ]
+        )
+        """,
+      options: .init(swiftPM: .init(buildSystem: .native)),
+      enableBackgroundIndexing: true,
+      pollIndex: true
+    )
+
+    let (uri, positions) = try project.openDocument("Plugin.swift")
+    let references = try await project.testClient.send(
+      ReferencesRequest(
+        textDocument: TextDocumentIdentifier(uri),
+        position: positions["1️⃣"],
+        context: ReferencesContext(includeDeclaration: false)
+      )
+    )
+    let otherURI = try project.uri(for: "Other.swift")
+    XCTAssertEqual(
+      references,
+      [Location(uri: otherURI, range: Range(try project.position(of: "2️⃣", in: "Other.swift")))]
+    )
+  }
 }
