@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+@_spi(SourceKitLSP) package import BuildServerProtocol
 import Foundation
 @_spi(SourceKitLSP) package import LanguageServerProtocol
 @_spi(SourceKitLSP) import LanguageServerProtocolExtensions
@@ -37,18 +38,28 @@ package struct FileBuildSettings: Hashable, Sendable {
   /// arguments while the build server is still busy computing build settings.
   package var isFallback: Bool
 
+  /// The target the build settings are for, if known.
+  package var target: BuildTargetIdentifier?
+
+  /// The identifier of the toolchain that the build server reported builds the file, if any.
+  package var toolchain: String?
+
   package init(
     compilerArguments: [String],
     workingDirectory: String? = nil,
     language: Language,
     data: LSPAny? = nil,
-    isFallback: Bool = false
+    isFallback: Bool = false,
+    target: BuildTargetIdentifier? = nil,
+    toolchain: String? = nil
   ) {
     self.compilerArguments = compilerArguments
     self.workingDirectory = workingDirectory
     self.language = language
     self.data = data
     self.isFallback = isFallback
+    self.target = target
+    self.toolchain = toolchain
   }
 
   /// Return arguments suitable for use by `newFile`.
@@ -78,12 +89,8 @@ package struct FileBuildSettings: Hashable, Sendable {
       default: break
       }
     }
-    return FileBuildSettings(
-      compilerArguments: arguments,
-      workingDirectory: self.workingDirectory,
-      language: self.language,
-      data: self.data,
-      isFallback: self.isFallback
-    )
+    var patched = self
+    patched.compilerArguments = arguments
+    return patched
   }
 }
