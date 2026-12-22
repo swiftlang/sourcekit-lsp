@@ -190,7 +190,7 @@ package struct RemoveRedundantParentheses: SyntaxRefactoringProvider {
       .closureExpr, .consumeExpr, .copyExpr, .declReferenceExpr, .dictionaryExpr,
       .discardAssignmentExpr, .doExpr, .editorPlaceholderExpr, .floatLiteralExpr,
       .genericSpecializationExpr, .ifExpr, .inOutExpr, .integerLiteralExpr,
-      .keyPathExpr, .macroExpansionExpr, .missingExpr, .nilLiteralExpr,
+      .keyPathExpr, .macroExpansionExpr, .missingExpr, .nilLiteralExpr, .nowaitExpr,
       .packElementExpr, .packExpansionExpr, .patternExpr, .postfixIfConfigExpr,
       .prefixOperatorExpr, .regexLiteralExpr, .simpleStringLiteralExpr,
       .stringLiteralExpr, .superExpr, .switchExpr, .tryExpr, .tupleExpr,
@@ -212,6 +212,8 @@ package struct RemoveRedundantParentheses: SyntaxRefactoringProvider {
       return macroExpansion.trailingClosure != nil || !macroExpansion.additionalTrailingClosures.isEmpty
     case .subscriptCallExpr(let subscriptCall):
       return subscriptCall.trailingClosure != nil || !subscriptCall.additionalTrailingClosures.isEmpty
+    case .nowaitExpr(let nowaitExpr):
+      return hasTrailingClosure(nowaitExpr.expression)
     default:
       return false
     }
@@ -348,6 +350,7 @@ package struct RemoveRedundantParentheses: SyntaxRefactoringProvider {
       .isExpr,
       .keyPathExpr,
       .missingExpr,
+      .nowaitExpr,
       .packElementExpr,
       .packExpansionExpr,
       .patternExpr,
