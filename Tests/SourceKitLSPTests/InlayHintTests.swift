@@ -12,6 +12,7 @@
 
 @_spi(SourceKitLSP) import LanguageServerProtocol
 import SKLogging
+import SKOptions
 import SKTestSupport
 import SourceKitLSP
 import SwiftExtensions
@@ -858,5 +859,129 @@ final class InlayHintTests: SourceKitLSPTestCase {
         ]
       )
     }
+  }
+
+  func testProtocolConformanceInlayHints() async throws {
+    let project = try await SwiftPMTestProject(
+      files: [
+        "MyFile.swift": """
+        protocol P {
+          func requirement()
+        }
+        struct S: P {
+          func requirement1️⃣() {}
+        }
+        """
+      ],
+      capabilities: ClientCapabilities(workspace: .init(inlayHint: .init(refreshSupport: true))),
+      options: SourceKitLSPOptions(inlayHints: .init(showProtocolConformances: true)),
+      enableBackgroundIndexing: true
+    )
+
+    let (uri, positions) = try project.openDocument("MyFile.swift")
+    let request = InlayHintRequest(textDocument: TextDocumentIdentifier(uri), range: nil)
+    var hints = try await project.testClient.send(request)
+    if !hints.contains(where: { $0.tooltip == .string("Satisfies protocol requirement from P") }) {
+      let refresh = expectation(description: "Refresh inlay hints")
+      project.testClient.handleSingleRequest { (_: InlayHintRefreshRequest) in
+        refresh.fulfill()
+        return VoidResponse()
+      }
+      try await fulfillmentOfOrThrow(refresh)
+      hints = try await project.testClient.send(request)
+    }
+
+    let conformanceHints = hints.filter { $0.tooltip == .string("Satisfies protocol requirement from P") }
+    XCTAssertEqual(
+      conformanceHints,
+      [
+        InlayHint(
+          position: positions["1️⃣"],
+          label: .string(" P"),
+          kind: nil,
+          textEdits: nil,
+          tooltip: .string("Satisfies protocol requirement from P")
+        )
+      ]
+    )
+  }
+
+  func testProtocolConformanceInlayHintForPropertyRequirement() async throws {
+    let project = try await SwiftPMTestProject(
+      files: [
+        "MyFile.swift": """
+        struct D: CustomStringConvertible {
+          let count1️⃣ = 1
+          var description2️⃣: String { "hello" }
+          let text3️⃣ = "text"
+        }
+        """
+      ],
+      capabilities: ClientCapabilities(workspace: .init(inlayHint: .init(refreshSupport: true))),
+      options: SourceKitLSPOptions(inlayHints: .init(showProtocolConformances: true)),
+      enableBackgroundIndexing: true
+    )
+
+    let (uri, positions) = try project.openDocument("MyFile.swift")
+    let request = InlayHintRequest(textDocument: TextDocumentIdentifier(uri), range: nil)
+    var hints = try await project.testClient.send(request)
+    let conformanceTooltip = "Satisfies protocol requirement from CustomStringConvertible"
+    if !hints.contains(where: { $0.tooltip == .string(conformanceTooltip) }) {
+      let refresh = expectation(description: "Refresh inlay hints")
+      project.testClient.handleSingleRequest { (_: InlayHintRefreshRequest) in
+        refresh.fulfill()
+        return VoidResponse()
+      }
+      try await fulfillmentOfOrThrow(refresh)
+      hints = try await project.testClient.send(request)
+    }
+
+    assertHintsEqual(
+      hints,
+      [
+        makeInlayHint(position: positions["1️⃣"], kind: .type, label: ": Int"),
+        InlayHint(
+          position: positions["2️⃣"],
+          label: .string(" CustomStringConvertible"),
+          kind: nil,
+          textEdits: nil,
+          tooltip: .string(conformanceTooltip)
+        ),
+        makeInlayHint(position: positions["3️⃣"], kind: .type, label: ": String"),
+      ]
+    )
+  }
+
+  func testProtocolConformanceInlayHintsDisabledByDefault() async throws {
+    let project = try await SwiftPMTestProject(
+      files: [
+        "MyFile.swift": """
+        protocol P {
+          func requirement()
+        }
+        struct S: P {
+          func requirement() {}
+        }
+        """
+      ],
+      capabilities: ClientCapabilities(workspace: .init(inlayHint: .init(refreshSupport: true))),
+      enableBackgroundIndexing: true
+    )
+
+    let (uri, _) = try project.openDocument("MyFile.swift")
+    let request = InlayHintRequest(textDocument: TextDocumentIdentifier(uri), range: nil)
+    let hints = try await project.testClient.send(request)
+    XCTAssertFalse(
+      hints.contains(where: {
+        switch $0.tooltip {
+        case .string(let value):
+          return value.contains("Satisfies protocol requirement")
+        case .markupContent(let content):
+          return content.value.contains("Satisfies protocol requirement")
+        case nil:
+          return false
+        }
+      })
+    )
   }
 }

@@ -315,6 +315,28 @@ public struct SourceKitLSPOptions: Sendable, Codable, Equatable, LSPAnyCodable {
     }
   }
 
+  public struct InlayHintOptions: Sendable, Codable, Equatable {
+    /// Show inlay hints for declarations that satisfy protocol requirements.
+    ///
+    /// When enabled, SourceKit-LSP shows an annotation on declarations that implement a protocol requirement,
+    /// indicating which protocol the requirement comes from.
+    public var showProtocolConformances: Bool?
+
+    public init(showProtocolConformances: Bool? = nil) {
+      self.showProtocolConformances = showProtocolConformances
+    }
+
+    public var showProtocolConformancesOrDefault: Bool {
+      return showProtocolConformances ?? false
+    }
+
+    static func merging(base: InlayHintOptions, override: InlayHintOptions?) -> InlayHintOptions {
+      return InlayHintOptions(
+        showProtocolConformances: override?.showProtocolConformances ?? base.showProtocolConformances
+      )
+    }
+  }
+
   public enum BackgroundPreparationMode: String, Sendable, Codable, Equatable {
     /// Build a target to prepare it.
     case build
@@ -364,6 +386,13 @@ public struct SourceKitLSPOptions: Sendable, Codable, Equatable, LSPAnyCodable {
   public var indexOrDefault: IndexOptions {
     get { index ?? .init() }
     set { index = newValue }
+  }
+
+  /// Options related to inlay hints.
+  private var inlayHints: InlayHintOptions?
+  public var inlayHintsOrDefault: InlayHintOptions {
+    get { inlayHints ?? .init() }
+    set { inlayHints = newValue }
   }
 
   /// Options related to logging, changing SourceKit-LSP’s logging behavior on non-Apple platforms.
@@ -501,6 +530,7 @@ public struct SourceKitLSPOptions: Sendable, Codable, Equatable, LSPAnyCodable {
     compilationDatabase: CompilationDatabaseOptions? = .init(),
     clangdOptions: [String]? = nil,
     index: IndexOptions? = .init(),
+    inlayHints: InlayHintOptions? = .init(),
     logging: LoggingOptions? = .init(),
     sourcekitd: SourceKitDOptions? = .init(),
     defaultWorkspaceType: WorkspaceType? = nil,
@@ -523,6 +553,7 @@ public struct SourceKitLSPOptions: Sendable, Codable, Equatable, LSPAnyCodable {
     self.compilationDatabase = compilationDatabase
     self.clangdOptions = clangdOptions
     self.index = index
+    self.inlayHints = inlayHints
     self.logging = logging
     self.sourcekitd = sourcekitd
     self.generatedFilesPath = generatedFilesPath
@@ -573,6 +604,7 @@ public struct SourceKitLSPOptions: Sendable, Codable, Equatable, LSPAnyCodable {
       ),
       clangdOptions: override?.clangdOptions ?? base.clangdOptions,
       index: IndexOptions.merging(base: base.indexOrDefault, override: override?.index),
+      inlayHints: InlayHintOptions.merging(base: base.inlayHintsOrDefault, override: override?.inlayHints),
       logging: LoggingOptions.merging(base: base.loggingOrDefault, override: override?.logging),
       sourcekitd: SourceKitDOptions.merging(base: base.sourcekitdOrDefault, override: override?.sourcekitd),
       defaultWorkspaceType: override?.defaultWorkspaceType ?? base.defaultWorkspaceType,
