@@ -41,6 +41,7 @@ The specific refactorings available depend on what code is selected or where the
 | **Convert To Switch Statement** | Select an if/else-if chain comparing the same value |
 | **Migrate to shorthand 'if let' syntax** | Cursor on `if let x = x` |
 | **Invert if condition** | Cursor on an `if` statement with a condition and an `else` block |
+| **Apply De Morgan's law** | Cursor inside a negated or combined boolean expression such as `!(a && b)` (also works for the bitwise operators) |
 
 ### Macros
 
@@ -83,6 +84,7 @@ The specific refactorings available depend on what code is selected or where the
 | **Add Explicit Codable Implementation** | Cursor on a type name with `Codable` conformance |
 | **Move To Extension** | Select one or more member declarations inside a type which aren't stored properties |
 | **Convert To Computed Property** | Select a variable declaration with an initializer |
+| **Convert to stored property** | Cursor on a computed property that only has a getter |
 | **Expand 'some' parameters to generic parameters** | Cursor on a function declaration using `some` opaque parameter types |
 | **Add Explicit Raw Values** | Cursor on an enum with an integer or `String` raw value type where some cases lack explicit raw values |
 | **Generate 'as' accessors for enum cases** | Cursor inside an enum that has a case with associated values |
