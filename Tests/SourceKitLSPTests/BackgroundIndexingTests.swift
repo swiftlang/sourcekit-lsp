@@ -3397,6 +3397,116 @@ final class BackgroundIndexingTests: SourceKitLSPTestCase {
       "Expected the index store path in the metal invocation: \(invocation)"
     )
   }
+
+  func testWaitForUpToDateIndexWorkDoneProgressAndCancellation() async throws {
+    let shouldGateIndexing = ThreadSafeBox<Bool>(initialValue: false)
+    let indexingStarted = WrappedSemaphore(name: "MyOtherFile indexing started")
+    let allowIndexingToProceed = WrappedSemaphore(name: "Allow MyOtherFile indexing to proceed")
+
+    let waitingProgressTokens = ThreadSafeBox<[ProgressToken]>(initialValue: [])
+
+    let hooks = Hooks(
+      indexHooks: IndexHooks(
+        updateIndexStoreTaskDidStart: { _ in
+          guard shouldGateIndexing.value else {
+            return
+          }
+          indexingStarted.signal()
+          allowIndexingToProceed.waitOrXCTFail()
+        }
+      )
+    )
+
+    let project = try await SwiftPMTestProject(
+      files: [
+        "MyFile.swift": """
+        func 1️⃣foo2️⃣() {}
+        """,
+        "MyOtherFile.swift": "",
+      ],
+      capabilities: ClientCapabilities(window: WindowClientCapabilities(workDoneProgress: true)),
+      hooks: hooks,
+      enableBackgroundIndexing: true,
+      preInitialization: { testClient in
+        testClient.handleMultipleRequests { (request: CreateWorkDoneProgressRequest) in
+          if case .string(let tokenString) = request.token, tokenString.hasPrefix("waiting-for-index.") {
+            waitingProgressTokens.withLock { $0.append(request.token) }
+          }
+          return VoidResponse()
+        }
+      }
+    )
+    defer {
+      shouldGateIndexing.withLock { $0 = false }
+      allowIndexingToProceed.signal()
+    }
+
+    let (uri, positions) = try project.openDocument("MyFile.swift")
+
+    // When the index is already up to date, rename should not create a waiting work done progress.
+    let initialRename = try await project.testClient.send(
+      RenameRequest(textDocument: TextDocumentIdentifier(uri), position: positions["1️⃣"], newName: "bar")
+    )
+    XCTAssertEqual(
+      initialRename,
+      WorkspaceEdit(changes: [uri: [TextEdit(range: positions["1️⃣"]..<positions["2️⃣"], newText: "bar")]])
+    )
+    XCTAssertEqual(waitingProgressTokens.value, [])
+
+    shouldGateIndexing.withLock { $0 = true }
+    let (otherUri, otherPositions) = try await project.changeFileOnDisk(
+      "MyOtherFile.swift",
+      newMarkedContents: """
+        func baz() {
+          3️⃣foo4️⃣()
+        }
+        """
+    )
+    try indexingStarted.waitOrThrow()
+
+    // Cancelling while waiting should return ResponseError.cancelled immediately without cancelling indexing.
+    let cancelledReplyReceived = self.expectation(description: "Cancelled rename reply received")
+    let requestID = project.testClient.send(
+      RenameRequest(textDocument: TextDocumentIdentifier(uri), position: positions["1️⃣"], newName: "bar")
+    ) { result in
+      XCTAssertEqual(result, .failure(ResponseError.cancelled))
+      cancelledReplyReceived.fulfill()
+    }
+
+    let beginNotification = try await project.testClient.nextNotification(
+      ofType: WorkDoneProgress.self,
+      satisfying: { notification in
+        guard case .begin(let data) = notification.value else {
+          return false
+        }
+        return data.title == "Waiting for index to update"
+      }
+    )
+
+    project.testClient.send(CancelRequestNotification(id: requestID))
+    try await fulfillmentOfOrThrow(cancelledReplyReceived)
+
+    _ = try await project.testClient.nextNotification(
+      ofType: WorkDoneProgress.self,
+      satisfying: { notification in
+        notification.token == beginNotification.token && notification.value == .end(WorkDoneProgressEnd())
+      }
+    )
+
+    // Unblock background indexing; a subsequent rename should wait for completion and include the new caller.
+    allowIndexingToProceed.signal()
+
+    let finalRename = try await project.testClient.send(
+      RenameRequest(textDocument: TextDocumentIdentifier(uri), position: positions["1️⃣"], newName: "bar")
+    )
+    XCTAssertEqual(
+      finalRename,
+      WorkspaceEdit(changes: [
+        uri: [TextEdit(range: positions["1️⃣"]..<positions["2️⃣"], newText: "bar")],
+        otherUri: [TextEdit(range: otherPositions["3️⃣"]..<otherPositions["4️⃣"], newText: "bar")],
+      ])
+    )
+  }
 }
 
 extension HoverResponseContents {

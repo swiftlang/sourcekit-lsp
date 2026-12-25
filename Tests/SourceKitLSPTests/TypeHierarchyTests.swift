@@ -14,6 +14,8 @@
 import SKLogging
 import SKTestSupport
 import SKUtilities
+import SemanticIndex
+import SourceKitLSP
 import SwiftExtensions
 import TSCBasic
 @_spi(SourceKitLSP) import ToolsProtocolsSwiftExtensions
@@ -431,6 +433,99 @@ final class TypeHierarchyTests: SourceKitLSPTestCase {
       supertypes,
       [TypeHierarchyItem(name: "MyClass", kind: .class, location: "1️⃣", in: project)]
     )
+  }
+
+  func testTypeHierarchyWaitsForUpToDateIndex() async throws {
+    let shouldGateIndexing = ThreadSafeBox<Bool>(initialValue: false)
+    let indexingStarted = WrappedSemaphore(name: "LibB indexing started")
+    let allowIndexingToProceed = WrappedSemaphore(name: "Allow LibB indexing to proceed")
+
+    let hooks = Hooks(
+      indexHooks: IndexHooks(
+        updateIndexStoreTaskDidStart: { _ in
+          guard shouldGateIndexing.value else {
+            return
+          }
+          indexingStarted.signal()
+          allowIndexingToProceed.waitOrXCTFail()
+        }
+      ),
+      preHandleRequest: { request in
+        if shouldGateIndexing.value,
+          request is TypeHierarchySubtypesRequest || request is TypeHierarchySupertypesRequest
+            || request is TypeHierarchyPrepareRequest
+        {
+          Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            allowIndexingToProceed.signal()
+          }
+        }
+      }
+    )
+
+    let project = try await SwiftPMTestProject(
+      files: [
+        "LibA/LibA.swift": """
+        public protocol 1️⃣MyProtocol {}
+        public protocol ExtraProtocol {}
+        """,
+        "LibB/LibB.swift": """
+        import LibA
+        """,
+      ],
+      manifest: """
+        let package = Package(
+          name: "MyLibrary",
+          targets: [
+            .target(name: "LibA"),
+            .target(name: "LibB", dependencies: ["LibA"]),
+          ]
+        )
+        """,
+      hooks: hooks,
+      enableBackgroundIndexing: true
+    )
+    defer {
+      shouldGateIndexing.withLock { $0 = false }
+      allowIndexingToProceed.signal()
+    }
+
+    let (libAUri, libAPositions) = try project.openDocument("LibA.swift")
+    let prepare = try await project.testClient.send(
+      TypeHierarchyPrepareRequest(textDocument: TextDocumentIdentifier(libAUri), position: libAPositions["1️⃣"])
+    )
+    let protocolItem = try XCTUnwrap(prepare?.only)
+    let subtypesBeforeEdit = try await project.testClient.send(TypeHierarchySubtypesRequest(item: protocolItem))
+    XCTAssertEqual(subtypesBeforeEdit, [])
+
+    shouldGateIndexing.withLock { $0 = true }
+    let (libBUri, libBPositions) = try await project.changeFileOnDisk(
+      "LibB.swift",
+      newMarkedContents: """
+        import LibA
+        public struct 2️⃣MyStruct: MyProtocol {}
+        """
+    )
+    try indexingStarted.waitOrThrow()
+
+    let subtypesAfterEdit = try await project.testClient.send(TypeHierarchySubtypesRequest(item: protocolItem))
+    XCTAssertEqual(subtypesAfterEdit?.map(\.name), ["MyStruct"])
+    XCTAssertEqual(subtypesAfterEdit?.map(\.uri), [libBUri])
+    XCTAssertEqual(subtypesAfterEdit?.map(\.range), [Range(libBPositions["2️⃣"])])
+
+    // Verify supertypes waits for pending index updates as well.
+    let subtypeItem = try XCTUnwrap(subtypesAfterEdit?.only)
+    _ = try await project.changeFileOnDisk(
+      "LibB.swift",
+      newMarkedContents: """
+        import LibA
+        public struct MyStruct: MyProtocol, ExtraProtocol {}
+        """
+    )
+    try indexingStarted.waitOrThrow()
+
+    let supertypes = try await project.testClient.send(TypeHierarchySupertypesRequest(item: subtypeItem))
+    XCTAssertEqual(supertypes?.map(\.name), ["ExtraProtocol", "MyProtocol"])
   }
 }
 

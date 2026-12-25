@@ -2325,11 +2325,52 @@ extension SourceKitLSPServer {
     )
   }
 
+  /// Waits for any in-progress background indexing in `workspace` to finish before performing a workspace-wide
+  /// index-dependent operation.
+  ///
+  /// Displays a `WorkDoneProgress` indicator if waiting takes longer than the configured debounce duration.
+  /// If the calling task is cancelled, this throws `CancellationError` immediately without cancelling the underlying
+  /// background indexing tasks.
+  func waitForUpToDateIndex(in workspace: Workspace) async throws {
+    guard workspace.options.backgroundIndexingOrDefault else {
+      return
+    }
+    try Task.checkCancellation()
+    guard let semanticIndexManager = await workspace.semanticIndexManager else {
+      return
+    }
+    try Task.checkCancellation()
+    guard await semanticIndexManager.hasPendingIndexTasks else {
+      return
+    }
+
+    let workDoneProgress = WorkDoneProgressManager(
+      server: self,
+      capabilityRegistry: capabilityRegistry,
+      tokenPrefix: "waiting-for-index",
+      initialDebounce: options.workDoneProgressDebounceDurationOrDefault,
+      title: "Waiting for index to update"
+    )
+
+    try await run {
+      let (stream, continuation) = AsyncStream<Void>.makeStream()
+      Task.detached(priority: Task.currentPriority) {
+        await semanticIndexManager.waitForUpToDateIndex()
+        continuation.finish()
+      }
+      for await _ in stream {}
+      try Task.checkCancellation()
+    } cleanup: {
+      await workDoneProgress?.end()
+    }
+  }
+
   func prepareCallHierarchy(
     _ req: CallHierarchyPrepareRequest,
     workspace: Workspace,
     languageService: any LanguageService
   ) async throws -> [CallHierarchyItem]? {
+    try await self.waitForUpToDateIndex(in: workspace)
     let symbols = try await languageService.symbolInfo(
       SymbolInfoRequest(
         textDocument: req.textDocument,
@@ -2372,9 +2413,12 @@ extension SourceKitLSPServer {
 
   func incomingCalls(_ req: CallHierarchyIncomingCallsRequest) async throws -> [CallHierarchyIncomingCall]? {
     guard let data = req.item.sourceKitData,
-      let workspace = await self.workspaceForDocument(uri: data.uri),
-      let index = await workspace.index(checkedFor: .deletedFiles)
+      let workspace = await self.workspaceForDocument(uri: data.uri)
     else {
+      return []
+    }
+    try await self.waitForUpToDateIndex(in: workspace)
+    guard let index = await workspace.index(checkedFor: .deletedFiles) else {
       return []
     }
     var callableUsrs = [data.usr]
@@ -2437,9 +2481,12 @@ extension SourceKitLSPServer {
 
   func outgoingCalls(_ req: CallHierarchyOutgoingCallsRequest) async throws -> [CallHierarchyOutgoingCall]? {
     guard let data = req.item.sourceKitData,
-      let workspace = await self.workspaceForDocument(uri: data.uri),
-      let index = await workspace.index(checkedFor: .deletedFiles)
+      let workspace = await self.workspaceForDocument(uri: data.uri)
     else {
+      return []
+    }
+    try await self.waitForUpToDateIndex(in: workspace)
+    guard let index = await workspace.index(checkedFor: .deletedFiles) else {
       return []
     }
 
@@ -2572,6 +2619,7 @@ extension SourceKitLSPServer {
     workspace: Workspace,
     languageService: any LanguageService
   ) async throws -> [TypeHierarchyItem]? {
+    try await self.waitForUpToDateIndex(in: workspace)
     let symbols = try await languageService.symbolInfo(
       SymbolInfoRequest(
         textDocument: req.textDocument,
@@ -2665,9 +2713,12 @@ extension SourceKitLSPServer {
 
   func supertypes(_ req: TypeHierarchySupertypesRequest) async throws -> [TypeHierarchyItem]? {
     guard let data = req.item.sourceKitData,
-      let workspace = await self.workspaceForDocument(uri: data.uri),
-      let index = await workspace.index(checkedFor: .deletedFiles)
+      let workspace = await self.workspaceForDocument(uri: data.uri)
     else {
+      return []
+    }
+    try await self.waitForUpToDateIndex(in: workspace)
+    guard let index = await workspace.index(checkedFor: .deletedFiles) else {
       return []
     }
 
@@ -2731,9 +2782,12 @@ extension SourceKitLSPServer {
 
   func subtypes(_ req: TypeHierarchySubtypesRequest) async throws -> [TypeHierarchyItem]? {
     guard let data = req.item.sourceKitData,
-      let workspace = await self.workspaceForDocument(uri: data.uri),
-      let index = await workspace.index(checkedFor: .deletedFiles)
+      let workspace = await self.workspaceForDocument(uri: data.uri)
     else {
+      return []
+    }
+    try await self.waitForUpToDateIndex(in: workspace)
+    guard let index = await workspace.index(checkedFor: .deletedFiles) else {
       return []
     }
 
