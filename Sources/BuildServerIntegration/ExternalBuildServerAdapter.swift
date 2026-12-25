@@ -116,11 +116,11 @@ package struct BuildServerConfig: Codable {
       // build server match the path SourceKit-LSP opened the package with.
       args.append("--experimental-skip-resolving-package-paths")
     }
-    if !options.backgroundIndexingOrDefault {
-      // When not background indexing we don't want to modify the user's `Package.resolved`, so force
-      // the use of the already-resolved versions. We can't do this while background indexing because
-      // the package may not have been resolved yet, in which case the native build server can still
-      // enumerate targets from the manifest alone.
+    if options.swiftPMOrDefault.forceResolvedVersions ?? !options.backgroundIndexingOrDefault {
+      // By default, when not background indexing we don't want to modify the user's `Package.resolved`, so force
+      // the use of the already-resolved versions. We don't do this by default while background indexing because
+      // the package may not have been resolved yet, in which case the native build server can still enumerate
+      // targets from the manifest alone. An explicit option overrides these defaults.
       args.append("--force-resolved-versions")
     }
     // Explicitly specify the package path.
