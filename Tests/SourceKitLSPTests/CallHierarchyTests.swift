@@ -13,6 +13,8 @@
 @_spi(SourceKitLSP) import LanguageServerProtocol
 import SKLogging
 import SKTestSupport
+import SemanticIndex
+import SourceKitLSP
 import SwiftExtensions
 import TSCBasic
 @_spi(SourceKitLSP) import ToolsProtocolsSwiftExtensions
@@ -979,5 +981,143 @@ final class CallHierarchyTests: SourceKitLSPTestCase {
         )
       ]
     )
+  }
+
+  func testCallHierarchyWaitsForUpToDateIndex() async throws {
+    let shouldGateIndexing = ThreadSafeBox<Bool>(initialValue: false)
+    let indexingStarted = WrappedSemaphore(name: "LibB indexing started")
+    let allowIndexingToProceed = WrappedSemaphore(name: "Allow LibB indexing to proceed")
+
+    let hooks = Hooks(
+      indexHooks: IndexHooks(
+        updateIndexStoreTaskDidStart: { _ in
+          guard shouldGateIndexing.value else {
+            return
+          }
+          indexingStarted.signal()
+          allowIndexingToProceed.waitOrXCTFail()
+        }
+      ),
+      preHandleRequest: { request in
+        if shouldGateIndexing.value,
+          request is CallHierarchyIncomingCallsRequest || request is CallHierarchyOutgoingCallsRequest
+            || request is CallHierarchyPrepareRequest
+        {
+          Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            allowIndexingToProceed.signal()
+          }
+        }
+      }
+    )
+
+    let project = try await SwiftPMTestProject(
+      files: [
+        "LibA/LibA.swift": """
+        public func 1️⃣foo() {}
+        public func qux() {}
+        """,
+        "LibB/LibB.swift": """
+        import LibA
+        """,
+      ],
+      manifest: """
+        let package = Package(
+          name: "MyLibrary",
+          targets: [
+            .target(name: "LibA"),
+            .target(name: "LibB", dependencies: ["LibA"]),
+          ]
+        )
+        """,
+      hooks: hooks,
+      enableBackgroundIndexing: true
+    )
+    defer {
+      shouldGateIndexing.withLock { $0 = false }
+      allowIndexingToProceed.signal()
+    }
+
+    let (libAUri, libAPositions) = try project.openDocument("LibA.swift")
+    let prepare = try await project.testClient.send(
+      CallHierarchyPrepareRequest(textDocument: TextDocumentIdentifier(libAUri), position: libAPositions["1️⃣"])
+    )
+    let fooItem = try XCTUnwrap(prepare?.only)
+    let callsBeforeEdit = try await project.testClient.send(CallHierarchyIncomingCallsRequest(item: fooItem))
+    XCTAssertEqual(callsBeforeEdit, [])
+
+    shouldGateIndexing.withLock { $0 = true }
+    let updatedLibBContents = """
+      import LibA
+      func 2️⃣bar() {
+        3️⃣foo()
+      }
+      """
+    let (libBUri, libBPositions) = try await project.changeFileOnDisk(
+      "LibB.swift",
+      newMarkedContents: updatedLibBContents
+    )
+    try indexingStarted.waitOrThrow()
+
+    let callsAfterEdit = try await project.testClient.send(CallHierarchyIncomingCallsRequest(item: fooItem))
+    XCTAssertEqual(
+      callsAfterEdit,
+      [
+        CallHierarchyIncomingCall(
+          from: CallHierarchyItem(
+            name: "bar()",
+            kind: .function,
+            tags: nil,
+            uri: libBUri,
+            range: Range(libBPositions["2️⃣"]),
+            selectionRange: Range(libBPositions["2️⃣"]),
+            data: SourceKitSymbolIdentifier(usr: "s:4LibB3baryyF", uri: libBUri).encodeToLSPAny()
+          ),
+          fromRanges: [Range(libBPositions["3️⃣"])]
+        )
+      ]
+    )
+
+    // Verify prepareCallHierarchy waits for pending index updates.
+    let updatedLibBWithBaz = """
+      import LibA
+      func 2️⃣bar() {
+        3️⃣foo()
+      }
+      func 4️⃣baz() {
+        5️⃣foo()
+      }
+      """
+    let (_, bazPositions) = try await project.changeFileOnDisk(
+      "LibB.swift",
+      newMarkedContents: updatedLibBWithBaz
+    )
+    try indexingStarted.waitOrThrow()
+    _ = project.testClient.openDocument(updatedLibBWithBaz, uri: libBUri)
+
+    let bazPrepare = try await project.testClient.send(
+      CallHierarchyPrepareRequest(textDocument: TextDocumentIdentifier(libBUri), position: bazPositions["4️⃣"])
+    )
+    let bazItem = try XCTUnwrap(bazPrepare?.only)
+    XCTAssertEqual(bazItem.name, "baz()")
+
+    // Verify outgoingCalls waits for pending index updates.
+    _ = try await project.changeFileOnDisk(
+      "LibB.swift",
+      newMarkedContents: """
+        import LibA
+        func bar() {
+          foo()
+        }
+        func baz() {
+          foo()
+          qux()
+        }
+        """
+    )
+    try indexingStarted.waitOrThrow()
+
+    let outgoing = try await project.testClient.send(CallHierarchyOutgoingCallsRequest(item: bazItem))
+    XCTAssertEqual(outgoing?.map(\.to.name), ["foo()", "qux()"])
   }
 }

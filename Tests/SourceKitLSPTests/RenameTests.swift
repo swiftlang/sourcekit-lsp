@@ -14,8 +14,11 @@
 @_spi(SourceKitLSP) import LanguageServerProtocol
 import SKLogging
 import SKTestSupport
+import SemanticIndex
+import SourceKitLSP
 import SwiftExtensions
 import ToolchainRegistry
+@_spi(SourceKitLSP) import ToolsProtocolsSwiftExtensions
 import XCTest
 
 final class RenameTests: SourceKitLSPTestCase {
@@ -1476,6 +1479,83 @@ final class RenameTests: SourceKitLSPTestCase {
         libAUri: [
           TextEdit(range: libAPositions["3️⃣"]..<libAPositions["4️⃣"], newText: newName)
         ],
+      ])
+    )
+  }
+
+  func testRenameWaitsForUpToDateIndex() async throws {
+    let shouldGateIndexing = ThreadSafeBox<Bool>(initialValue: false)
+    let indexingStarted = WrappedSemaphore(name: "LibB indexing started")
+    let allowIndexingToProceed = WrappedSemaphore(name: "Allow LibB indexing to proceed")
+
+    let hooks = Hooks(
+      indexHooks: IndexHooks(
+        updateIndexStoreTaskDidStart: { _ in
+          guard shouldGateIndexing.value else {
+            return
+          }
+          indexingStarted.signal()
+          allowIndexingToProceed.waitOrXCTFail()
+        }
+      ),
+      preHandleRequest: { request in
+        if shouldGateIndexing.value, request is RenameRequest {
+          Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            allowIndexingToProceed.signal()
+          }
+        }
+      }
+    )
+
+    let project = try await SwiftPMTestProject(
+      files: [
+        "LibA/LibA.swift": """
+        public func 1️⃣foo2️⃣() {}
+        """,
+        "LibB/LibB.swift": """
+        import LibA
+        """,
+      ],
+      manifest: """
+        let package = Package(
+          name: "MyLibrary",
+          targets: [
+            .target(name: "LibA"),
+            .target(name: "LibB", dependencies: ["LibA"]),
+          ]
+        )
+        """,
+      hooks: hooks,
+      enableBackgroundIndexing: true
+    )
+    defer {
+      shouldGateIndexing.withLock { $0 = false }
+      allowIndexingToProceed.signal()
+    }
+
+    let (libAUri, libAPositions) = try project.openDocument("LibA.swift")
+
+    shouldGateIndexing.withLock { $0 = true }
+    let (libBUri, libBPositions) = try await project.changeFileOnDisk(
+      "LibB.swift",
+      newMarkedContents: """
+        import LibA
+        func bar() {
+          3️⃣foo4️⃣()
+        }
+        """
+    )
+    try indexingStarted.waitOrThrow()
+
+    let result = try await project.testClient.send(
+      RenameRequest(textDocument: TextDocumentIdentifier(libAUri), position: libAPositions["1️⃣"], newName: "baz")
+    )
+    XCTAssertEqual(
+      result,
+      WorkspaceEdit(changes: [
+        libAUri: [TextEdit(range: libAPositions["1️⃣"]..<libAPositions["2️⃣"], newText: "baz")],
+        libBUri: [TextEdit(range: libBPositions["3️⃣"]..<libBPositions["4️⃣"], newText: "baz")],
       ])
     )
   }

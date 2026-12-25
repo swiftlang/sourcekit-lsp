@@ -284,6 +284,7 @@ extension SourceKitLSPServer {
     guard let workspace = await workspaceForDocument(uri: uri) else {
       throw ResponseError.workspaceNotOpen(uri)
     }
+    try await self.waitForUpToDateIndex(in: workspace)
     let primaryFileLanguageService = try await workspace.primaryLanguageService(for: uri, snapshot.language)
 
     // Determine the local edits and the USR to rename

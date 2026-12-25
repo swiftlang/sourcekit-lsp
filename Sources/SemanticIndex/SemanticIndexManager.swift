@@ -379,6 +379,11 @@ package final actor SemanticIndexManager {
     await buildGraphGenerationTasks.values.concurrentForEach { await $0.value }
   }
 
+  /// Whether there are any in-progress tasks that could update the index.
+  package var hasPendingIndexTasks: Bool {
+    !buildGraphGenerationTasks.isEmpty || !fileOrBuildTargetChangedTasks.isEmpty || !inProgressIndexTasks.isEmpty
+  }
+
   /// Wait for all in-progress index tasks to finish.
   package func waitForUpToDateIndex() async {
     logger.info("Waiting for up-to-date index")
