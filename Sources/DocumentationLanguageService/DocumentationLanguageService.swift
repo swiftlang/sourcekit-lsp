@@ -30,6 +30,15 @@ package actor DocumentationLanguageService: LanguageService, Sendable {
 
   let documentationManager: DocCDocumentationManager
 
+  /// For each open document, the task that publishes its symbol link diagnostics, if the client doesn't pull them.
+  var inFlightPublishDiagnosticsTasks: [DocumentURI: Task<Void, Never>] = [:]
+
+  /// The symbol link diagnostics that were last published for each open document.
+  var publishedDiagnostics: [DocumentURI: [Diagnostic]] = [:]
+
+  /// Open documents containing symbol links whose diagnostics need to be refreshed when the index changes.
+  var documentsWithSymbolLinks: Set<DocumentURI> = []
+
   var documentManager: DocumentManager {
     get throws {
       guard let sourceKitLSPServer else {
@@ -55,6 +64,13 @@ package actor DocumentationLanguageService: LanguageService, Sendable {
   ) async throws {
     self.sourceKitLSPServer = sourceKitLSPServer
     self.documentationManager = DocCDocumentationManager(buildServerManager: workspace.buildServerManager)
+    await sourceKitLSPServer.registerCapabilities(
+      for: ServerCapabilities(
+        diagnosticProvider: DiagnosticOptions(interFileDependencies: true, workspaceDiagnostics: false)
+      ),
+      languages: [.markdown, .tutorial],
+      registry: workspace.capabilityRegistry
+    )
   }
 
   package nonisolated func canHandle(toolchain: Toolchain) -> Bool {
@@ -75,11 +91,14 @@ package actor DocumentationLanguageService: LanguageService, Sendable {
     _ notification: DidOpenTextDocumentNotification,
     snapshot: DocumentSnapshot
   ) async {
-    // The DocumentationLanguageService does not do anything with document events
+    await schedulePublishSymbolLinkDiagnostics(for: snapshot)
   }
 
   package func closeDocument(_ notification: DidCloseTextDocumentNotification) async {
-    // The DocumentationLanguageService does not do anything with document events
+    let uri = notification.textDocument.uri
+    inFlightPublishDiagnosticsTasks.removeValue(forKey: uri)?.cancel()
+    publishedDiagnostics[uri] = nil
+    documentsWithSymbolLinks.remove(uri)
   }
 
   package func reopenDocument(_ notification: ReopenTextDocumentNotification) async {
@@ -104,7 +123,7 @@ package actor DocumentationLanguageService: LanguageService, Sendable {
     postEditSnapshot: DocumentSnapshot,
     edits: [SwiftSyntax.SourceEdit]
   ) async {
-    // The DocumentationLanguageService does not do anything with document events
+    await schedulePublishSymbolLinkDiagnostics(for: postEditSnapshot)
   }
 
   package func definition(_ req: DefinitionRequest) async throws -> LocationsOrLocationLinksResponse? {
@@ -169,17 +188,7 @@ package actor DocumentationLanguageService: LanguageService, Sendable {
     }
 
     let occurrence = try await sourceKitLSPServer.withOnDiskDocumentManager { onDiskDocumentManager in
-      try await index.primaryDefinitionOrDeclarationOccurrence(
-        ofDocCSymbolLink: symbolLink,
-        matchingSuffix: true,
-        fetchSymbolGraph: { location in
-          guard let uri = location.uri else { return nil }
-          return try await workspace.primaryLanguageService(
-            for: uri,
-            workspace.buildServerManager.defaultLanguageInCanonicalTarget(for: uri)
-          ).symbolGraph(forOnDiskContentsAt: location, in: workspace, manager: onDiskDocumentManager)
-        }
-      )
+      try await resolve(symbolLink, in: workspace, index: index, onDiskDocumentManager: onDiskDocumentManager)
     }
 
     guard let targetLocation = occurrence?.location.lspLocation else {
@@ -187,6 +196,26 @@ package actor DocumentationLanguageService: LanguageService, Sendable {
       return nil
     }
     return .locations([targetLocation])
+  }
+
+  /// Resolve the given symbol link to the occurrence of the symbol it refers to.
+  func resolve(
+    _ symbolLink: DocCSymbolLink,
+    in workspace: Workspace,
+    index: CheckedIndex,
+    onDiskDocumentManager: OnDiskDocumentManager
+  ) async throws -> SymbolOccurrence? {
+    try await index.primaryDefinitionOrDeclarationOccurrence(
+      ofDocCSymbolLink: symbolLink,
+      matchingSuffix: true,
+      fetchSymbolGraph: { location in
+        guard let uri = location.uri else { return nil }
+        return try await workspace.primaryLanguageService(
+          for: uri,
+          workspace.buildServerManager.defaultLanguageInCanonicalTarget(for: uri)
+        ).symbolGraph(forOnDiskContentsAt: location, in: workspace, manager: onDiskDocumentManager)
+      }
+    )
   }
 
   /// Walks the Markdown/DocC AST looking for a symbol link that contains a

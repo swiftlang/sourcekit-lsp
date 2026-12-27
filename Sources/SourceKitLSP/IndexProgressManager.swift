@@ -24,7 +24,7 @@ import ToolsProtocolsSwiftExtensions
 actor IndexProgressManager {
   /// A queue on which `indexTaskWasQueued` and `indexProgressStatusDidChange` are handled.
   ///
-  /// This allows the two functions two be `nonisolated` (and eg. the caller of `indexProgressStatusDidChange` doesn't have to
+  /// This allows the two functions to be `nonisolated` (and e.g. the caller of `indexProgressStatusDidChange` doesn't have to
   /// wait for the work done progress to be updated) while still guaranteeing that there is only one
   /// `indexProgressStatusDidChangeImpl` running at a time, preventing race conditions that would cause two
   /// `WorkDoneProgressManager`s to be created.
@@ -54,6 +54,9 @@ actor IndexProgressManager {
 
   /// While there are ongoing index tasks, a `WorkDoneProgressManager` that displays the work done progress.
   private var workDoneProgress: WorkDoneProgressManager?
+
+  /// Whether background indexing is in progress.
+  private var isIndexing = false
 
   init(sourceKitLSPServer: SourceKitLSPServer) {
     self.sourceKitLSPServer = sourceKitLSPServer
@@ -126,8 +129,15 @@ actor IndexProgressManager {
       await logModulesReport(sourceKitLSPServer)
       await workDoneProgress?.end()
       workDoneProgress = nil
+      if isIndexing {
+        isIndexing = false
+        await sourceKitLSPServer.handleBackgroundIndexingFinished()
+      }
+      // No progress left to report.
       return
     }
+
+    isIndexing = true
 
     if let workDoneProgress {
       await workDoneProgress.update(message: message, percentage: percentage)
