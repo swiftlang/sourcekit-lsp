@@ -137,6 +137,9 @@ package actor SourceKitLSPServer {
   /// the method of the request (ie. the value of `TextDocumentRequest.method`).
   private var inProgressTextDocumentRequests: [DocumentURI: [(id: RequestID, requestMethod: String)]] = [:]
 
+  /// The diagnostics most recently published for each open document, keyed by the language service that produced them.
+  private var publishedDiagnostics: [DocumentURI: [LanguageServiceType: [Diagnostic]]] = [:]
+
   var onExit: () -> Void
 
   /// The files that we asked the client to watch.
@@ -388,13 +391,17 @@ package actor SourceKitLSPServer {
     }
   }
 
+  /// - Parameters:
+  ///   - mergeResponses: The closure used to merge responses from all language services.
+  ///     If `nil`, the first non-nil response is returned by the request handler.
   private func handleRequest<RequestType: TextDocumentRequest>(
     for request: RequestAndReply<RequestType>,
     requestHandler:
       @Sendable @escaping (
         RequestType, Workspace, any LanguageService
       ) async throws ->
-      RequestType.Response
+      RequestType.Response,
+    mergeResponses: (@Sendable ([RequestType.Response]) -> RequestType.Response)? = nil
   ) async {
     await request.reply {
       let request = request.params
@@ -406,6 +413,36 @@ package actor SourceKitLSPServer {
       if languageServices.isEmpty {
         throw ResponseError.unknown("No language service for '\(request.textDocument.uri)' found")
       }
+
+      if let mergeResponses {
+        let responses = try await withThrowingTaskGroup(of: (Int, RequestType.Response?).self) { group in
+          var responsesInLanguageServiceOrder = [RequestType.Response?](repeating: nil, count: languageServices.count)
+          for (index, languageService) in languageServices.enumerated() {
+            group.addTask {
+              do {
+                return (index, try await requestHandler(request, workspace, languageService))
+              } catch let error as ResponseError where error.code == .requestNotImplemented {
+                return (index, nil)
+              } catch is FallThroughToNextLanguageService {
+                return (index, nil)
+              }
+            }
+          }
+          for try await (index, response) in group {
+            responsesInLanguageServiceOrder[index] = response
+          }
+          return responsesInLanguageServiceOrder.compactMap { $0 }
+        }
+
+        guard !responses.isEmpty else {
+          throw ResponseError(
+            code: .requestNotImplemented,
+            message: "No language service implements \(type(of: request).method)"
+          )
+        }
+        return mergeResponses(responses)
+      }
+
       // Return the results from the first language service that produces a non-nil response.
       // A language service can opt out of handling this request for the given service by throwing
       // `ResponseError.requestNotImplemented` (it never implements this method) or
@@ -428,6 +465,28 @@ package actor SourceKitLSPServer {
     }
   }
 
+  /// Publish the diagnostics that `languageService` produced for the given document,
+  /// merged with the latest diagnostics from the document's other language services.
+  package func publishDiagnostics(
+    _ diagnostics: [Diagnostic],
+    for uri: DocumentURI,
+    from languageService: any LanguageService
+  ) async {
+    guard documentManager.openDocuments.contains(uri) else {
+      return
+    }
+    publishedDiagnostics[uri, default: [:]][LanguageServiceType(type(of: languageService))] = diagnostics
+    guard let workspace = await workspaceForDocument(uri: uri),
+      let diagnostics = publishedDiagnostics[uri]
+    else {
+      return
+    }
+    let mergedDiagnostics = workspace.languageServices(forOpenDocument: uri).flatMap {
+      diagnostics[LanguageServiceType(type(of: $0))] ?? []
+    }
+    sendNotificationToClient(PublishDiagnosticsNotification(uri: uri, diagnostics: mergedDiagnostics))
+  }
+
   /// Send the given notification to the editor.
   package nonisolated func sendNotificationToClient(_ notification: some NotificationType) {
     client.send(notification)
@@ -436,6 +495,13 @@ package actor SourceKitLSPServer {
   /// Send the given request to the editor.
   package func sendRequestToClient<R: RequestType>(_ request: R) async throws -> R.Response {
     return try await client.send(request)
+  }
+
+  /// Notify all language services that background indexing has finished.
+  func handleBackgroundIndexingFinished() async {
+    for languageService in workspaces.flatMap(\.allLanguageServices) {
+      await languageService.handleBackgroundIndexingFinished()
+    }
   }
 
   /// After the language service has crashed, send `DidOpenTextDocumentNotification`s to a newly instantiated language service for previously open documents.
@@ -715,7 +781,20 @@ extension SourceKitLSPServer: QueueBasedMessageHandler {
     case let request as RequestAndReply<DocumentColorRequest>:
       await self.handleRequest(for: request, requestHandler: self.documentColor)
     case let request as RequestAndReply<DocumentDiagnosticsRequest>:
-      await self.handleRequest(for: request, requestHandler: self.documentDiagnostic)
+      await self.handleRequest(
+        for: request,
+        requestHandler: self.documentDiagnostic,
+        mergeResponses: { reports in
+          let items = reports.flatMap { report -> [Diagnostic] in
+            guard case .full(let fullReport) = report else {
+              logger.fault("Cannot combine unchanged diagnostic reports")
+              return []
+            }
+            return fullReport.items
+          }
+          return .full(RelatedFullDocumentDiagnosticReport(items: items))
+        }
+      )
     case let request as RequestAndReply<DocumentFormattingRequest>:
       await self.handleRequest(for: request, requestHandler: self.documentFormatting)
     case let request as RequestAndReply<DocumentRangeFormattingRequest>:
@@ -1375,6 +1454,7 @@ extension SourceKitLSPServer {
     }
 
     let uri = notification.textDocument.uri
+    publishedDiagnostics[uri] = nil
 
     await workspace.buildServerManager.unregisterForChangeNotifications(for: uri)
 
@@ -2234,7 +2314,7 @@ extension SourceKitLSPServer {
           includeDeclaration: req.context.includeDeclaration
         )
         locations += localLocations
-      } catch let error as ResponseError {
+      } catch is ResponseError {
         logger.debug("localReferences not supported for this language service")
       } catch {
         logger.error("Unexpected error computing local references: \(String(describing: error))")
