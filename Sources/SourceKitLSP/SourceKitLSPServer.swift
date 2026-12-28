@@ -2453,20 +2453,23 @@ extension SourceKitLSPServer {
 
     let callableUsrs = try [data.usr] + index.occurrences(relatedToUSR: data.usr, roles: .accessorOf).map(\.symbol.usr)
     let callOccurrences = try callableUsrs.flatMap { try index.occurrences(relatedToUSR: $0, roles: .containedBy) }
-      .filter(\.shouldShowInCallHierarchy)
+      .filter { $0.shouldShowInCallHierarchy && $0.symbol.kind.isCallable }
+
+    // Group the calls by callee so that multiple calls to the same function are reported as a single item with multiple
+    // `fromRanges`.
+    let calleeUsrsToCalls = Dictionary(grouping: callOccurrences, by: \.symbol.usr)
+
     var calls: [CallHierarchyOutgoingCall] = []
     let copiedFileMap = await workspace.buildServerManager.cachedCopiedFileMap
-    for occurrence in callOccurrences {
-      guard occurrence.symbol.kind.isCallable else {
-        continue
-      }
-      guard let location = occurrence.location.lspLocation else {
-        continue
-      }
-      let remappedLocation = location.adjusted(for: copiedFileMap)
-
+    for (calleeUsr, callsList) in calleeUsrsToCalls {
       // Resolve the callee's definition to find its location
-      guard let definition = try index.primaryDefinitionOrDeclarationOccurrence(ofUSR: occurrence.symbol.usr) else {
+      guard let definition = try index.primaryDefinitionOrDeclarationOccurrence(ofUSR: calleeUsr) else {
+        continue
+      }
+
+      let locations = callsList.compactMap { $0.location.lspLocation }.sorted(byLocation: \.self)
+      let remappedLocations = locations.adjusted(for: copiedFileMap)
+      guard !remappedLocations.isEmpty else {
         continue
       }
 
@@ -2475,9 +2478,12 @@ extension SourceKitLSPServer {
       }
       let remappedItem = item.adjusted(for: copiedFileMap)
 
-      calls.append(CallHierarchyOutgoingCall(to: remappedItem, fromRanges: [remappedLocation.range]))
+      calls.append(CallHierarchyOutgoingCall(to: remappedItem, fromRanges: remappedLocations.map(\.range)))
     }
-    return calls.sorted(by: { $0.to.name < $1.to.name })
+    return calls.sorted {
+      ($0.to.name, Location(uri: $0.to.uri, range: $0.to.range))
+        < ($1.to.name, Location(uri: $1.to.uri, range: $1.to.range))
+    }
   }
 
   /// The type hierarchy item for the type defined at `definition`.
