@@ -117,25 +117,20 @@ actor InlayHintManager {
       }
 
       let lineDelta = change.text.count(where: \.isNewline) - (range.upperBound.line - range.lowerBound.line)
-      let columnDelta =
+      // The UTF-16 column at which the inserted text ends in the post-edit document.
+      let insertedTextEndColumn =
         if let lastNewlineIndex = change.text.lastIndex(where: \.isNewline) {
           change.text.utf16.distance(from: change.text.index(after: lastNewlineIndex), to: change.text.endIndex)
         } else {
-          change.text.utf16.count
+          range.lowerBound.utf16index + change.text.utf16.count
         }
 
       func shiftedPosition(_ position: Position) -> Position {
         let newUtf16Index =
           if position.line == range.upperBound.line {
-            if lineDelta > 0 {
-              // The line does change, we thus have to calculate the offset of the hint in the new line
-              // This offset has the length of all characters added by the edit after the newline (columnDelta)
-              // + the length of the text between the end of the edit and the start of the hint
-              columnDelta + position.utf16index - range.upperBound.utf16index
-            } else {
-              // The line does not change, just add the column delta
-              position.utf16index + columnDelta
-            }
+            // The text between the end of the edit and the hint is unchanged, so the hint keeps its distance from the end
+            // of the edit.
+            insertedTextEndColumn + position.utf16index - range.upperBound.utf16index
           } else {
             // The hint is on a different line than the edit, the column doesn't change
             position.utf16index
