@@ -210,6 +210,40 @@ final class InlayHintTests: SourceKitLSPTestCase {
     }
   }
 
+  /// Checks that a cached inlay hint is shifted correctly by an edit, before the background refresh recomputes it.
+  ///
+  /// `initialText` must contain a single `: Int` hint at `3️⃣`. The range from `1️⃣` to `2️⃣` is replaced by
+  /// `replacement` and the hint is then expected at the position of `3️⃣` in `expectedText`.
+  private func assertInlayHintShifted(
+    initialText: String,
+    replacement: String,
+    expectedText: String,
+    file: StaticString = #filePath,
+    line: UInt = #line
+  ) async throws {
+    let blocker = InlayHintBackgroundRefreshBlocker()
+
+    try await runInlayHintTestCase(initialText: initialText, hooks: blocker.hooks) { context in
+      try await context.checkInlayHintsComputedInTheBackgroundMatch(expected: [
+        makeInlayHint(position: context.positions["3️⃣"], kind: .type, label: ": Int")
+      ])
+
+      blocker.enable()
+      context.sendChange(range: context.positions["1️⃣"]..<context.positions["2️⃣"], text: replacement)
+
+      let shiftedHints = try await context.getCachedInlayHints()
+      blocker.unblock()
+
+      let expectedPosition = DocumentPositions.extract(from: expectedText).positions["3️⃣"]
+      assertHintsEqual(
+        shiftedHints,
+        [makeInlayHint(position: expectedPosition, kind: .type, label: ": Int")],
+        file: file,
+        line: line
+      )
+    }
+  }
+
   // MARK: - Tests
 
   func testEmpty() async throws {
@@ -858,5 +892,46 @@ final class InlayHintTests: SourceKitLSPTestCase {
         ]
       )
     }
+  }
+
+  func testInlayHintShiftingWithDeletionOnSameLine() async throws {
+    try await assertInlayHintShifted(
+      initialText: "let ab1️⃣c2️⃣3️⃣ = 1",
+      replacement: "",
+      expectedText: "let ab3️⃣ = 1"
+    )
+  }
+
+  func testInlayHintShiftingWithReplacementOnSameLine() async throws {
+    try await assertInlayHintShifted(
+      initialText: "/* 1️⃣👨‍💻2️⃣ */ let x3️⃣ = 1",
+      replacement: "abc",
+      expectedText: "/* abc */ let x3️⃣ = 1"
+    )
+  }
+
+  func testInlayHintShiftingWhenJoiningLines() async throws {
+    try await assertInlayHintShifted(
+      initialText: """
+        let1️⃣
+          2️⃣x3️⃣ = 1
+        """,
+      replacement: " ",
+      expectedText: "let x3️⃣ = 1"
+    )
+  }
+
+  func testInlayHintShiftingWhenReplacingLineBreakByLineBreak() async throws {
+    try await assertInlayHintShifted(
+      initialText: """
+        let1️⃣
+            2️⃣x3️⃣ = 1
+        """,
+      replacement: "\n  ",
+      expectedText: """
+        let
+          x3️⃣ = 1
+        """
+    )
   }
 }
