@@ -421,6 +421,119 @@ final class CallHierarchyTests: SourceKitLSPTestCase {
     )
   }
 
+  func testOutgoingCallHierarchyGroupsMultipleCallsToSameFunction() async throws {
+    let project = try await IndexedSingleSwiftFileTestProject(
+      """
+      func 1️⃣foo() {}
+      func 2️⃣bar() {}
+      func 3️⃣testFunc() {
+        4️⃣foo()
+        5️⃣bar()
+        6️⃣foo()
+      }
+      """
+    )
+    let prepare = try await project.testClient.send(
+      CallHierarchyPrepareRequest(
+        textDocument: TextDocumentIdentifier(project.fileURI),
+        position: project.positions["3️⃣"]
+      )
+    )
+    let initialItem = try XCTUnwrap(prepare?.only)
+    let calls = try await project.testClient.send(CallHierarchyOutgoingCallsRequest(item: initialItem))
+    XCTAssertEqual(
+      calls,
+      [
+        CallHierarchyOutgoingCall(
+          to: CallHierarchyItem(
+            name: "bar()",
+            kind: .function,
+            tags: nil,
+            uri: project.fileURI,
+            range: Range(project.positions["2️⃣"]),
+            selectionRange: Range(project.positions["2️⃣"]),
+            data: [
+              "usr": "s:4test3baryyF",
+              "uri": .string(project.fileURI.stringValue),
+            ]
+          ),
+          fromRanges: [Range(project.positions["5️⃣"])]
+        ),
+        CallHierarchyOutgoingCall(
+          to: CallHierarchyItem(
+            name: "foo()",
+            kind: .function,
+            tags: nil,
+            uri: project.fileURI,
+            range: Range(project.positions["1️⃣"]),
+            selectionRange: Range(project.positions["1️⃣"]),
+            data: [
+              "usr": "s:4test3fooyyF",
+              "uri": .string(project.fileURI.stringValue),
+            ]
+          ),
+          fromRanges: [Range(project.positions["4️⃣"]), Range(project.positions["6️⃣"])]
+        ),
+      ]
+    )
+  }
+
+  func testOutgoingCallHierarchyDoesNotGroupOverloads() async throws {
+    let project = try await IndexedSingleSwiftFileTestProject(
+      """
+      func 1️⃣foo(_ x: Int) {}
+      func 2️⃣foo(_ x: String) {}
+      func 3️⃣testFunc() {
+        4️⃣foo("")
+        5️⃣foo(1)
+      }
+      """
+    )
+    let prepare = try await project.testClient.send(
+      CallHierarchyPrepareRequest(
+        textDocument: TextDocumentIdentifier(project.fileURI),
+        position: project.positions["3️⃣"]
+      )
+    )
+    let initialItem = try XCTUnwrap(prepare?.only)
+    let calls = try await project.testClient.send(CallHierarchyOutgoingCallsRequest(item: initialItem))
+    XCTAssertEqual(
+      calls,
+      [
+        CallHierarchyOutgoingCall(
+          to: CallHierarchyItem(
+            name: "foo(_:)",
+            kind: .function,
+            tags: nil,
+            uri: project.fileURI,
+            range: Range(project.positions["1️⃣"]),
+            selectionRange: Range(project.positions["1️⃣"]),
+            data: [
+              "usr": "s:4test3fooyySiF",
+              "uri": .string(project.fileURI.stringValue),
+            ]
+          ),
+          fromRanges: [Range(project.positions["5️⃣"])]
+        ),
+        CallHierarchyOutgoingCall(
+          to: CallHierarchyItem(
+            name: "foo(_:)",
+            kind: .function,
+            tags: nil,
+            uri: project.fileURI,
+            range: Range(project.positions["2️⃣"]),
+            selectionRange: Range(project.positions["2️⃣"]),
+            data: [
+              "usr": "s:4test3fooyySSF",
+              "uri": .string(project.fileURI.stringValue),
+            ]
+          ),
+          fromRanges: [Range(project.positions["4️⃣"])]
+        ),
+      ]
+    )
+  }
+
   func testOutgoingCallHierarchyFromVariableAccessor() async throws {
     let project = try await IndexedSingleSwiftFileTestProject(
       """
