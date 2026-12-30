@@ -77,6 +77,20 @@ package actor SourceKitLSPServer {
 
   package nonisolated let documentManager = DocumentManager()
 
+  /// Test discovery reads open snapshots. Coalesce edits until the next refresh instead of scanning on each edit.
+  private var changedTestDocuments: Set<DocumentURI> = []
+
+  private func invalidateTests(for uri: DocumentURI) {
+    if workspacesAndIsImplicit.count > 1, capabilityRegistry?.clientHasWorkspaceTestsRefreshSupport == true {
+      changedTestDocuments.insert(uri)
+    }
+  }
+
+  func takeChangedTestDocuments() -> Set<DocumentURI> {
+    defer { changedTestDocuments = [] }
+    return changedTestDocuments
+  }
+
   package nonisolated let syntaxTreeManager = SyntaxTreeManager()
 
   /// The `TaskScheduler` that schedules all background indexing tasks.
@@ -325,17 +339,18 @@ package actor SourceKitLSPServer {
   private func scheduleUpdateOfUriToWorkspace() {
     messageHandlingQueue.async(priority: .low, metadata: .globalConfigurationChange) {
       logger.info("Updating URI to workspace")
+      var movedDocuments = false
       // For each document that has moved to a different workspace, close it in
       // the old workspace and open it in the new workspace.
       for docUri in self.documentManager.openDocuments {
-        await self.workspaceQueue.async {
+        let moved = await self.workspaceQueue.async {
           let oldWorkspace = self.workspaceForUri[docUri]?.value
           let newWorkspace = await self.computeWorkspaceForDocument(uri: docUri)
           guard newWorkspace !== oldWorkspace else {
-            return  // Nothing to do, workspace didn't change for this document
+            return false
           }
           guard let snapshot = try? self.documentManager.latestSnapshot(docUri) else {
-            return
+            return false
           }
           if let oldWorkspace = oldWorkspace {
             await self.closeDocument(
@@ -362,7 +377,13 @@ package actor SourceKitLSPServer {
               workspace: newWorkspace
             )
           }
+          return true
         }.valuePropagatingCancellation
+        movedDocuments = movedDocuments || moved
+      }
+      // Discovery of unsaved tests needs the language service in the new workspace.
+      if movedDocuments {
+        await self.entryPointManager.refresh()
       }
       // `indexProgressManager` iterates over all workspaces in the SourceKitLSPServer. Modifying workspaces might thus
       // update the index progress status.
@@ -1307,6 +1328,7 @@ extension SourceKitLSPServer {
     let textDocument = notification.textDocument
     let uri = textDocument.uri
     let language = textDocument.language
+    invalidateTests(for: uri)
 
     let languageServices = await workspace.languageServices(for: uri, language)
 
@@ -1376,6 +1398,7 @@ extension SourceKitLSPServer {
 
     let uri = notification.textDocument.uri
 
+    invalidateTests(for: uri)
     await workspace.buildServerManager.unregisterForChangeNotifications(for: uri)
 
     for languageService in workspace.languageServices(forOpenDocument: uri) {
@@ -1412,6 +1435,7 @@ extension SourceKitLSPServer {
       // Already logged failure
       return
     }
+    invalidateTests(for: uri)
     for languageService in workspace.languageServices(forOpenDocument: uri) {
       await languageService.changeDocument(
         notification,
@@ -1517,6 +1541,9 @@ extension SourceKitLSPServer {
         await removedWorkspaces.concurrentForEach { await $0.shutdown() }
       }
     }
+
+    // A removed workspace won't send another build target change to invalidate its entry points.
+    await entryPointManager.refresh()
   }
 
   func didChangeWatchedFiles(_ notification: DidChangeWatchedFilesNotification) async {
@@ -1525,10 +1552,45 @@ extension SourceKitLSPServer {
     // a file doesn't mean a file can't affect the build server's build settings
     // (e.g. Package.swift doesn't have build settings but affects build
     // settings). Inform the build server about all file changes.
-    await workspaces.concurrentForEach { await $0.filesDidChange(notification.changes) }
+    let workspaces = self.workspaces
+    // Ownership of these documents is already accounted for by the watched-file events below.
+    if !changedTestDocuments.isEmpty {
+      changedTestDocuments.subtract(notification.changes.map(\.uri))
+    }
+    let refreshSupported =
+      capabilityRegistry?.clientHasWorkspaceTestsRefreshSupport == true
+      || capabilityRegistry?.clientHasWorkspacePlaygroundsRefreshSupport == true
+    let canScopeRefresh =
+      refreshSupported && workspaces.count > 1 && !notification.changes.isEmpty
+      && notification.changes.allSatisfy { event in
+        // Structural edits and build configuration changes may affect source-file ownership.
+        guard event.type == .changed, let url = event.uri.fileURL,
+          Language(inferredFromFileExtension: event.uri) != nil
+        else { return false }
+        return url.lastPathComponent != "Package.swift" && !url.lastPathComponent.hasPrefix("Package@swift-")
+      }
+    let knownSourceFilesByWorkspace = await workspaces.concurrentMap { workspace in
+      (workspace, await workspace.filesDidChange(notification.changes, collectSourceFiles: canScopeRefresh))
+    }
+    guard canScopeRefresh else {
+      await entryPointManager.refresh()
+      return
+    }
 
-    // Schedule updating entry point cache.
-    await entryPointManager.refresh()
+    let changedFiles = Set(notification.changes.map { $0.uri.symlinkTarget ?? $0.uri })
+    let knownChangedFiles = knownSourceFilesByWorkspace.reduce(into: Set<DocumentURI>()) { files, entry in
+      files.formUnion(entry.1 ?? [])
+    }
+    guard changedFiles.isSubset(of: knownChangedFiles) else {
+      await entryPointManager.refresh()
+      return
+    }
+
+    // A workspace that couldn't query its build server may discover tests in any open document.
+    let affectedWorkspaces = knownSourceFilesByWorkspace.compactMap { workspace, knownFiles in
+      knownFiles?.isDisjoint(with: changedFiles) == true ? nil : workspace
+    }
+    await entryPointManager.refresh(only: affectedWorkspaces)
   }
 
   func setBackgroundIndexingPaused(_ request: SetOptionsRequest) async throws -> VoidResponse {
@@ -2827,6 +2889,11 @@ extension SourceKitLSPServer {
       await workspace.semanticIndexManager?.scheduleReindex()
     }
     return VoidResponse()
+  }
+
+  /// Allows tests to drain discovery scheduled by build server initialization.
+  package func waitForEntryPointRefresh() async {
+    await entryPointManager.waitForPendingRefreshes()
   }
 
   func workspaceTests(_ req: WorkspaceTestsRequest) async throws -> [TestItem] {

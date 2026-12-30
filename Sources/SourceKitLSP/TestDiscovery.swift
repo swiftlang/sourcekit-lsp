@@ -325,13 +325,23 @@ struct TestDiscovery {
 
   /// Collects all test cases from all workspaces and merges them into a sorted, deduplicated list.
   func workspaceTests() async -> [TestItem] {
-    return await self.sourceKitLSPServer.workspaces
+    let perWorkspace = await self.sourceKitLSPServer.workspaces
       .concurrentMap { workspace in
-        await orLog("Getting tests in workspace") {
-          try await self.tests(in: workspace).prefixTestsWithModuleName(workspace: workspace)
-        } ?? []
+        await self.workspaceTests(in: workspace) ?? []
       }
-      .flatMap(\.self)
+    return Self.finalizeWorkspaceTests(perWorkspace.flatMap(\.self))
+  }
+
+  /// Return nil on failure so a later refresh can retry discovery for this workspace.
+  func workspaceTests(in workspace: Workspace) async -> [AnnotatedTestItem]? {
+    return await orLog("Getting tests in workspace") {
+      try await self.tests(in: workspace).prefixTestsWithModuleName(workspace: workspace)
+    }
+  }
+
+  static func finalizeWorkspaceTests(_ tests: [AnnotatedTestItem]) -> [TestItem] {
+    return
+      tests
       .mergingTestsInExtensions()
       .sorted(byLocation: \.location)
       .deduplicatingIds()

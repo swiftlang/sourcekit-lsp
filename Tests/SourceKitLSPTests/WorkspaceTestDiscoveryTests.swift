@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 @_spi(Testing) import BuildServerIntegration
+@_spi(SourceKitLSP) import BuildServerProtocol
 import Foundation
 @_spi(SourceKitLSP) import LanguageServerProtocol
 import SKLogging
@@ -1269,6 +1270,249 @@ final class WorkspaceTestDiscoveryTests: SourceKitLSPTestCase {
         )
       ]
     )
+  }
+
+  private func makeTwoWorkspaceProject(
+    onBuildGraphWait: @escaping @Sendable () async -> Void = {}
+  ) async throws -> MultiFileTestProject {
+    let manifest = """
+      // swift-tools-version: 5.10
+
+      import PackageDescription
+
+      \(packageManifestWithTestTarget)
+      """
+    let initialRefresh = expectation(description: "Initial workspace/tests/refresh")
+    let project = try await MultiFileTestProject(
+      files: [
+        "PackageA/Package.swift": manifest,
+        "PackageA/Tests/MyLibraryTests/ATests.swift": """
+        import XCTest
+
+        class ATests: XCTestCase {
+          func testA() {}
+        }
+        """,
+        "PackageB/Package.swift": manifest,
+        "PackageB/Tests/MyLibraryTests/BTests.swift": """
+        import XCTest
+
+        class BTests: XCTestCase {
+          func testB() {}
+        }
+        """,
+      ],
+      workspaces: { scratchDirectory in
+        [
+          WorkspaceFolder(
+            uri: DocumentURI(scratchDirectory.appending(component: "PackageA", directoryHint: .isDirectory))
+          ),
+          WorkspaceFolder(
+            uri: DocumentURI(scratchDirectory.appending(component: "PackageB", directoryHint: .isDirectory))
+          ),
+        ]
+      },
+      capabilities: ClientCapabilities(experimental: [WorkspaceTestsRefreshRequest.method: true]),
+      hooks: Hooks(
+        buildServerHooks: BuildServerHooks(preHandleRequest: { request in
+          if request is WorkspaceWaitForBuildSystemUpdatesRequest {
+            await onBuildGraphWait()
+          }
+        })
+      ),
+      preInitialization: { testClient in
+        testClient.handleSingleRequest { (_: WorkspaceTestsRefreshRequest) in
+          initialRefresh.fulfill()
+          return VoidResponse()
+        }
+      }
+    )
+    try await fulfillmentOfOrThrow(initialRefresh)
+    // Both build servers may request a refresh during startup, even after the first results arrive.
+    try await project.testClient.send(SynchronizeRequest(index: true))
+    await project.testClient.server.waitForEntryPointRefresh()
+    let initialTests = try await project.testClient.send(WorkspaceTestsRequest())
+    XCTAssertEqual(
+      initialTests.flatMap(\.children).map(\.id),
+      ["MyLibraryTests.ATests/testA()", "MyLibraryTests.BTests/testB()"]
+    )
+    return project
+  }
+
+  func testRefreshOnlyRescansWorkspaceOwningChangedFile() async throws {
+    let waitRequestCount = ThreadSafeBox<Int>(initialValue: 0)
+    let project = try await makeTwoWorkspaceProject {
+      waitRequestCount.withLock { $0 += 1 }
+    }
+    let initialWaitRequestCount = waitRequestCount.value
+
+    _ = try await project.testClient.withWaitingFor(WorkspaceTestsRefreshRequest.self) {
+      try await project.changeFileOnDisk(
+        "ATests.swift",
+        newMarkedContents: """
+          import XCTest
+
+          class ATests: XCTestCase {
+            func testRenamed() {}
+          }
+          """,
+        synchronize: false
+      )
+    }
+
+    let updatedTests = try await project.testClient.send(WorkspaceTestsRequest())
+    XCTAssertEqual(
+      updatedTests.flatMap(\.children).map(\.id),
+      ["MyLibraryTests.ATests/testRenamed()", "MyLibraryTests.BTests/testB()"]
+    )
+    XCTAssertEqual(waitRequestCount.value - initialWaitRequestCount, 1)
+
+    // Removing B must also drop its cached results, even if no more files change.
+    let folderB = WorkspaceFolder(uri: DocumentURI(project.scratchDirectory.appending(component: "PackageB")))
+    try await project.testClient.withWaitingFor(WorkspaceTestsRefreshRequest.self) {
+      project.testClient.send(
+        DidChangeWorkspaceFoldersNotification(event: WorkspaceFoldersChangeEvent(removed: [folderB]))
+      )
+    }
+    let remainingTests = try await project.testClient.send(WorkspaceTestsRequest())
+    XCTAssertEqual(remainingTests, updatedTests.filter { $0.id == "MyLibraryTests.ATests" })
+  }
+
+  func testRefreshIncludesUnsavedAndDiscardedChangesInAnotherWorkspace() async throws {
+    let project = try await makeTwoWorkspaceProject()
+    let client = project.testClient
+    let (uri, _) = try project.openDocument("BTests.swift")
+    try await client.send(SynchronizeRequest())
+    // Consume the invalidation from opening B before testing an edit to the already-open document.
+    client.send(DidChangeWatchedFilesNotification(changes: [FileEvent(uri: uri, type: .changed)]))
+    try await client.send(SynchronizeRequest())
+    await client.server.waitForEntryPointRefresh()
+    client.send(
+      DidChangeTextDocumentNotification(
+        textDocument: VersionedTextDocumentIdentifier(uri, version: 1),
+        contentChanges: [
+          TextDocumentContentChangeEvent(
+            range: nil,
+            text: "import XCTest\nclass BTests: XCTestCase { func testUnsaved() {} }"
+          )
+        ]
+      )
+    )
+    try await client.send(SynchronizeRequest())
+    _ = try await client.withWaitingFor(WorkspaceTestsRefreshRequest.self) {
+      try await project.changeFileOnDisk("ATests.swift", newMarkedContents: "", synchronize: false)
+    }
+    let edited = try await client.send(WorkspaceTestsRequest())
+    XCTAssertEqual(edited.flatMap(\.children).map(\.id), ["MyLibraryTests.BTests/testUnsaved()"])
+
+    client.send(DidCloseTextDocumentNotification(textDocument: TextDocumentIdentifier(uri)))
+    try await client.send(SynchronizeRequest())
+    _ = try await client.withWaitingFor(WorkspaceTestsRefreshRequest.self) {
+      try await project.changeFileOnDisk(
+        "ATests.swift",
+        newMarkedContents: "import XCTest\nclass ATests: XCTestCase { func testA() {} }",
+        synchronize: false
+      )
+    }
+    let discarded = try await client.send(WorkspaceTestsRequest())
+    XCTAssertEqual(
+      discarded.flatMap(\.children).map(\.id),
+      ["MyLibraryTests.ATests/testA()", "MyLibraryTests.BTests/testB()"]
+    )
+  }
+
+  func testRefreshAfterUnsavedDocumentMovesToAnotherWorkspace() async throws {
+    let database = """
+      [{
+        "directory": "$TEST_DIR_BACKSLASH_ESCAPED",
+        "arguments": ["swiftc", "$TEST_DIR_BACKSLASH_ESCAPED/Shared.swift"],
+        "file": "Shared.swift"
+      }]
+      """
+    let project = try await MultiFileTestProject(
+      files: [
+        "A/compile_commands.json": database,
+        "B/compile_commands.json": database,
+        "Shared.swift": "",
+      ],
+      workspaces: { root in
+        ["A", "B"].map { WorkspaceFolder(uri: DocumentURI(root.appending(component: $0, directoryHint: .isDirectory))) }
+      },
+      capabilities: ClientCapabilities(experimental: [WorkspaceTestsRefreshRequest.method: true])
+    )
+    let client = project.testClient
+    let uri = try project.uri(for: "Shared.swift")
+    let folderA = DocumentURI(project.scratchDirectory.appending(component: "A", directoryHint: .isDirectory))
+    let folderB = DocumentURI(project.scratchDirectory.appending(component: "B", directoryHint: .isDirectory))
+    client.handleMultipleRequests { (_: WorkspaceTestsRefreshRequest) in VoidResponse() }
+    client.openDocument("import XCTest\nclass Shared: XCTestCase { func testUnsaved() {} }", uri: uri)
+    try await client.send(SynchronizeRequest(index: true))
+    await client.server.waitForEntryPointRefresh()
+    assertEqual(await client.server.workspaceForDocument(uri: uri)?.rootUri, folderA)
+
+    client.send(
+      DidChangeWorkspaceFoldersNotification(
+        event: WorkspaceFoldersChangeEvent(removed: [WorkspaceFolder(uri: folderA)])
+      )
+    )
+    try await client.send(SynchronizeRequest())
+    try await repeatUntilExpectedResult {
+      await client.server.workspaceForDocument(uri: uri)?.rootUri == folderB
+    }
+    try await client.send(SynchronizeRequest())
+    await client.server.waitForEntryPointRefresh()
+    let tests = try await client.send(WorkspaceTestsRequest())
+    XCTAssertEqual(tests.flatMap(\.children).map(\.label), ["testUnsaved()"])
+  }
+
+  func testFailedDiscoveryIsRetriedOnTheNextRefresh() async throws {
+    let project = try await makeTwoWorkspaceProject()
+    let client = project.testClient
+    let uri = try project.uri(for: "BTests.swift")
+    // Simulate discovery seeing a modified snapshot before the document has a language service.
+    try client.server.documentManager.open(uri, language: .swift, version: 1, text: "")
+    try await client.withWaitingFor(WorkspaceTestsRefreshRequest.self) {
+      client.send(DidChangeWatchedFilesNotification(changes: [FileEvent(uri: uri, type: .changed)]))
+    }
+    let failed = try await client.send(WorkspaceTestsRequest())
+    XCTAssertEqual(failed.map(\.id), ["MyLibraryTests.ATests"])
+
+    // Clear the failure without sending another notification for B.
+    try client.server.documentManager.close(uri)
+    _ = try await client.withWaitingFor(WorkspaceTestsRefreshRequest.self) {
+      try await project.changeFileOnDisk("ATests.swift", newMarkedContents: "", synchronize: false)
+    }
+    let recovered = try await client.send(WorkspaceTestsRequest())
+    XCTAssertEqual(recovered.map(\.id), ["MyLibraryTests.BTests"])
+  }
+
+  func testRefreshRetainsChangesToAnotherWorkspaceDuringDiscovery() async throws {
+    let pauseDiscovery = ThreadSafeBox<Bool>(initialValue: false)
+    let discoveryStarted = MultiEntrySemaphore(name: "Discovering tests in A")
+    let resumeDiscovery = MultiEntrySemaphore(name: "Processed the edit in B")
+    let project = try await makeTwoWorkspaceProject {
+      if pauseDiscovery.value {
+        discoveryStarted.signal()
+        await resumeDiscovery.waitOrXCTFail()
+      }
+    }
+
+    let refreshes = expectation(description: "Refresh after each workspace edit")
+    refreshes.expectedFulfillmentCount = 2
+    project.testClient.handleMultipleRequests { (_: WorkspaceTestsRefreshRequest) in
+      refreshes.fulfill()
+      return VoidResponse()
+    }
+    pauseDiscovery.withLock { $0 = true }
+    defer { resumeDiscovery.signal() }
+    try await project.changeFileOnDisk("ATests.swift", newMarkedContents: "", synchronize: false)
+    try await discoveryStarted.waitOrThrow()
+    try await project.changeFileOnDisk("BTests.swift", newMarkedContents: "")
+    resumeDiscovery.signal()
+    try await fulfillmentOfOrThrow(refreshes)
+
+    let tests = try await project.testClient.send(WorkspaceTestsRequest())
+    XCTAssertEqual(tests, [])
   }
 
   func testRefreshIsSentAfterFileDeleted() async throws {
