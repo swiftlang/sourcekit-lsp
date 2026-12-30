@@ -4366,6 +4366,66 @@ final class CodeActionTests: SourceKitLSPTestCase {
     )
   }
 
+  func testInlineVariableDoesNotReplaceMemberWithSameName() async throws {
+    try await assertCodeActions(
+      """
+      struct Point { var offset: Int }
+      func shift(p: Point) -> Int {1️⃣
+        let 2️⃣offset = p.offset + 13️⃣
+        return p.offset + 4️⃣offset5️⃣
+      }
+      """,
+      markers: ["2️⃣"],
+      exhaustive: false
+    ) { uri, positions in
+      [
+        CodeAction(
+          title: "Inline variable",
+          kind: .refactorInline,
+          diagnostics: nil,
+          edit: WorkspaceEdit(
+            changes: [
+              uri: [
+                TextEdit(range: positions["4️⃣"]..<positions["5️⃣"], newText: "(p.offset + 1)"),
+                TextEdit(range: positions["1️⃣"]..<positions["3️⃣"], newText: ""),
+              ]
+            ]
+          )
+        )
+      ]
+    }
+  }
+
+  func testInlineVariableDoesNotReplaceKeyPathComponentWithSameName() async throws {
+    try await assertCodeActions(
+      """
+      struct Point { var offset: Int }
+      func shift(p: Point) -> Int {1️⃣
+        let 2️⃣offset = p.offset3️⃣
+        return p[keyPath: \\Point.offset] + 4️⃣offset5️⃣
+      }
+      """,
+      markers: ["2️⃣"],
+      exhaustive: false
+    ) { uri, positions in
+      [
+        CodeAction(
+          title: "Inline variable",
+          kind: .refactorInline,
+          diagnostics: nil,
+          edit: WorkspaceEdit(
+            changes: [
+              uri: [
+                TextEdit(range: positions["4️⃣"]..<positions["5️⃣"], newText: "p.offset"),
+                TextEdit(range: positions["1️⃣"]..<positions["3️⃣"], newText: ""),
+              ]
+            ]
+          )
+        )
+      ]
+    }
+  }
+
   func testInlineVariableSupportsBacktickedIdentifiers() async throws {
     try await assertCodeActions(
       """
