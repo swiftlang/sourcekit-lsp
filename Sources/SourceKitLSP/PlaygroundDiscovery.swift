@@ -24,7 +24,7 @@ struct PlaygroundDiscovery {
     self.sourceKitLSPServer = sourceKitLSPServer
   }
 
-  private func playgrounds(in workspace: Workspace) async -> [Playground] {
+  func playgrounds(in workspace: Workspace) async -> [Playground] {
     let playgroundsFromSyntacticIndex = await workspace.syntacticIndex.playgrounds()
 
     // We don't need to sort the playgrounds here because they will get sorted by `workspacePlaygrounds`
@@ -32,9 +32,14 @@ struct PlaygroundDiscovery {
   }
 
   func workspacePlaygrounds() async -> [Playground] {
-    return await sourceKitLSPServer.workspaces
-      .concurrentMap { await self.playgrounds(in: $0) }
-      .flatMap { $0 }
-      .sorted(byLocation: \.location)
+    return Self.finalizeWorkspacePlaygrounds(
+      await sourceKitLSPServer.workspaces
+        .concurrentMap { await self.playgrounds(in: $0) }
+        .flatMap { $0 }
+    )
+  }
+
+  static func finalizeWorkspacePlaygrounds(_ playgrounds: [Playground]) -> [Playground] {
+    return playgrounds.sorted(byLocation: \.location)
   }
 }

@@ -47,14 +47,18 @@ fileprivate actor SourceFilesWithSameRealpathInferrer {
     return value
   }
 
+  func realpaths(of documents: [DocumentURI]) -> Set<DocumentURI> {
+    return Set(documents.map { realpath(of: $0) })
+  }
+
   /// Returns the URIs of all source files in the project that have the same realpath as a document in `documents` but
   /// are not in `documents`.
   ///
   /// This is useful in the following scenario: A project has target A containing A.swift an target B containing B.swift
   /// B.swift is a symlink to A.swift. When A.swift is modified, both the dependencies of A and B need to be marked as
   /// having an out-of-date preparation status, not just A.
-  package func sourceFilesWithSameRealpath(as documents: [DocumentURI]) async -> [DocumentURI] {
-    let realPaths = Set(documents.map { realpath(of: $0) })
+  func sourceFilesWithSameRealpath(as documents: [DocumentURI]) async -> [DocumentURI]? {
+    let realPaths = realpaths(of: documents)
     return await orLog("Determining source files with same realpath") {
       var result: [DocumentURI] = []
       let filesAndDirectories = try await buildServerManager.sourceFiles(includeNonBuildableFiles: true)
@@ -64,7 +68,7 @@ fileprivate actor SourceFilesWithSameRealpathInferrer {
         }
       }
       return result
-    } ?? []
+    }
   }
 
   func filesDidChange(_ events: [FileEvent]) {
@@ -442,16 +446,17 @@ package final class Workspace: Sendable, BuildServerManagerDelegate {
     return await uncheckedIndex?.checked(for: checkLevel)
   }
 
-  package func filesDidChange(_ events: [FileEvent]) async {
+  /// Handles file events and returns the realpaths of the changed source files known to this workspace.
+  /// Returns `nil` if collection was skipped or the build server couldn't provide its source file list.
+  package func filesDidChange(_ events: [FileEvent], collectSourceFiles: Bool) async -> Set<DocumentURI>? {
     // First clear any cached realpaths in `sourceFilesWithSameRealpathInferrer`.
     await sourceFilesWithSameRealpathInferrer.filesDidChange(events)
 
     // Now infer any edits for source files that share the same realpath as one of the modified files.
-    var events = events
-    events +=
-      await sourceFilesWithSameRealpathInferrer
-      .sourceFilesWithSameRealpath(as: events.filter { $0.type == .changed }.map(\.uri))
-      .map { FileEvent(uri: $0, type: .changed) }
+    let aliases = await sourceFilesWithSameRealpathInferrer.sourceFilesWithSameRealpath(
+      as: events.filter { $0.type == .changed }.map(\.uri)
+    )
+    let events = events + (aliases ?? []).map { FileEvent(uri: $0, type: .changed) }
 
     // Notify all clients about the reported and inferred edits.
     await buildServerManager.filesDidChange(events)
@@ -469,6 +474,10 @@ package final class Workspace: Sendable, BuildServerManagerDelegate {
       await $0.filesDidChange(events)
     }
     _ = await (updateSyntacticIndex, updateSemanticIndex, updateLanguageServices)
+    guard collectSourceFiles, aliases != nil else {
+      return nil
+    }
+    return await sourceFilesWithSameRealpathInferrer.realpaths(of: eventsWithSourceFileInfo.map { $0.0.uri })
   }
 
   // MARK: - Language service management
