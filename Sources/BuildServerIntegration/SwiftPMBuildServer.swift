@@ -801,10 +801,11 @@ package actor SwiftPMBuildServer: BuiltInBuildServer {
       return
     }
     logger.debug("Preparing '\(target.forLogging)' using \(self.toolchain.identifier)")
+    let projectRootPath: String = try projectRoot.filePath
     var arguments = [
       try swift.filePath, "build",
       "--build-system", "native",
-      "--package-path", try projectRoot.filePath,
+      "--package-path", projectRootPath,
       "--scratch-path", self.swiftPMWorkspace.location.scratchDirectory.pathString,
       "--disable-index-store",
       "--target", try target.swiftpmTargetProperties.target,
@@ -885,7 +886,7 @@ package actor SwiftPMBuildServer: BuiltInBuildServer {
 
     let result = try await Process.run(
       arguments: arguments,
-      workingDirectory: nil,
+      workingDirectory: try TSCBasic.AbsolutePath(validating: projectRootPath),
       outputRedirection: .stream(
         stdout: { @Sendable bytes in stdoutHandler.handleDataFromPipe(Data(bytes)) },
         stderr: { @Sendable bytes in stderrHandler.handleDataFromPipe(Data(bytes)) }

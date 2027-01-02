@@ -216,6 +216,94 @@ struct SwiftPMBuildServerTests {
     }
   }
 
+  #if !os(Windows)
+  @Test
+  func testPrepareWorkingDirectory() async throws {
+    try await withTestScratchDir { tempDir in
+      try FileManager.default.createFiles(
+        root: tempDir,
+        files: [
+          "pkg with spaces/Sources/lib/a.swift": "",
+          "pkg with spaces/Package.swift": """
+          // swift-tools-version:4.2
+          import PackageDescription
+          let package = Package(
+            name: "a",
+            targets: [.target(name: "lib")]
+          )
+          """,
+        ]
+      )
+      let packageRoot = tempDir.appending(component: "pkg with spaces")
+      let runnerCWD = try URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .resolvingSymlinksInPath()
+        .filePath
+      #expect(runnerCWD != (try packageRoot.resolvingSymlinksInPath().filePath))
+
+      let recordedCWDFile = tempDir.appending(component: "recorded-cwd.txt")
+      let escapedOutputPath = try recordedCWDFile.filePath.replacing("'", with: "'\\''")
+      let fakeSwift = tempDir.appending(component: "fake-swift")
+      let wrapperScript = """
+        #!/bin/sh
+        pwd -P > '\(escapedOutputPath)'
+        """
+      try wrapperScript.write(to: fakeSwift, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o755],
+        ofItemAtPath: try fakeSwift.filePath
+      )
+
+      let baseToolchain = try #require(
+        await ToolchainRegistry.forTesting.preferredToolchain(containing: [
+          \.clang, \.clangd, \.sourcekitd, \.swift, \.swiftc,
+        ])
+      )
+      let customToolchain = Toolchain(
+        identifier: baseToolchain.identifier,
+        displayName: baseToolchain.displayName,
+        path: baseToolchain.path,
+        clang: baseToolchain.clang,
+        swift: fakeSwift,
+        swiftc: baseToolchain.swiftc,
+        swiftFormat: baseToolchain.swiftFormat,
+        swiftPlay: baseToolchain.swiftPlay,
+        clangd: baseToolchain.clangd,
+        metal: baseToolchain.metal,
+        sourcekitd: baseToolchain.sourcekitd,
+        sourceKitClientPlugin: baseToolchain.sourceKitClientPlugin,
+        sourceKitServicePlugin: baseToolchain.sourceKitServicePlugin,
+        libIndexStore: baseToolchain.libIndexStore
+      )
+
+      let connection = LocalConnection(receiverName: "dummy")
+      let handler = IgnoringMessageHandler()
+      connection.start(handler: handler)
+      let swiftpmBuildServer = try await SwiftPMBuildServer(
+        projectRoot: packageRoot,
+        toolchainRegistry: ToolchainRegistry(toolchains: [customToolchain]),
+        options: SourceKitLSPOptions(
+          swiftPM: .init(buildSystem: .native),
+          backgroundIndexing: false
+        ),
+        connectionToSourceKitLSP: connection
+      )
+
+      _ = await swiftpmBuildServer.waitForBuildSystemUpdates(request: WorkspaceWaitForBuildSystemUpdatesRequest())
+      let targetsResponse = try await swiftpmBuildServer.buildTargets(request: WorkspaceBuildTargetsRequest())
+      let libTarget = try #require(targetsResponse.targets.first(where: { $0.displayName == "lib" }))
+
+      _ = try await swiftpmBuildServer.prepare(request: BuildTargetPrepareRequest(targets: [libTarget.id]))
+
+      let recordedCWD = try String(contentsOf: recordedCWDFile, encoding: .utf8)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      #expect(
+        try URL(fileURLWithPath: recordedCWD).resolvingSymlinksInPath().filePath
+          == packageRoot.resolvingSymlinksInPath().filePath
+      )
+    }
+  }
+  #endif
+
   @Test
   func testExtraArgumentsArePassedVerbatim() async throws {
     try await withTestScratchDir { tempDir in
